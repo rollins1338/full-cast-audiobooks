@@ -15,13 +15,14 @@ first-run setup). Ctrl+C stops both machines safely; running the same command ag
 resumes.
 
 Env: FULLCAST_SECOND_PC_CONFIG (where the second PC is saved, see second_pc.py),
-     FULLCAST_WIN_CPS (its speed estimate, default 6 chars/s),
+     FULLCAST_WIN_CPS (its speed in chars/s; overrides the measured speed),
      FULLCAST_WIN_RETRY (seconds between offline re-checks, default 300).
 """
 
 import argparse, json, os, re, shutil, signal, subprocess, sys, threading, time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 import render_engine as RE
@@ -31,6 +32,15 @@ from render_engine import assign_ids, chunk_ok, fmt_dur, find_voice, load_plan, 
 ROOT = RE.ROOT
 ENGINE = ROOT / "render_engine.py"
 WIN = "C:/fullcast"          # the second PC's root, replaced from the saved config
+
+# The second PC's own measured speed, kept next to render_engine's speed.json.
+SPEED_SECOND_PC = Path.home() / ".cache" / "full_cast_audiobooks" / "speed_second_pc.json"
+DEFAULT_WIN_CPS = 2.0        # a CPU-only XTTS box; the 6 it used to assume was 3x too kind
+WIN_RATE_TICK = 300.0        # while it renders, measure and save its speed this often
+LIVE_MIN_SPAN = 2.0          # seconds of progress needed before a live rate is trusted
+HANDOVER_POLL = 60.0         # how often the idle PC re-asks "is the second PC too slow?"
+HANDOVER_FACTOR = 0.8        # take a chapter back only if clearly faster here
+LINUX_MODEL_LOAD = 60.0      # the head start a chapter taken back needs on this PC
 
 
 def wpath(*parts):
@@ -153,6 +163,48 @@ def set_status(name, **kw):
             setattr(m, k, v)
 
 
+# ------------------------------------------------------------------ speeds
+
+def saved_rate(path=None):
+    """A speed file's chars_per_sec, or None."""
+    try:
+        return float(json.loads(Path(path or SPEED_SECOND_PC).read_text())["chars_per_sec"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_rate(cps, path=None):
+    """Remember a measured speed, the way render_engine keeps this PC's own."""
+    try:
+        path = Path(path or SPEED_SECOND_PC)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"chars_per_sec": round(float(cps), 3),
+                                    "updated": datetime.now().isoformat(timespec="seconds")}))
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def initial_win_cps(env=None, path=None):
+    """(chars/s, where it came from) for the second PC: env > measured file > default."""
+    env = os.environ if env is None else env
+    raw = (env.get("FULLCAST_WIN_CPS") or "").strip()
+    if raw:
+        try:
+            value = float(raw)
+            if value > 0:
+                return value, "env"
+        except ValueError:
+            pass
+    measured = saved_rate(path)
+    if measured and measured > 0:
+        return measured, "file"
+    return DEFAULT_WIN_CPS, "default"
+
+
+def rate_label(source):
+    return {"file": "(measured)", "env": "(FULLCAST_WIN_CPS)"}.get(source, "(default guess)")
+
+
 # ------------------------------------------------------------------ scheduler
 
 def win_can_take(weight_ch, remaining_chars, win_cps, linux_cps, linux_dead=False):
@@ -166,19 +218,24 @@ def win_can_take(weight_ch, remaining_chars, win_cps, linux_cps, linux_dead=Fals
     return weight_ch / max(win_cps, 1e-6) <= remaining_chars / max(linux_cps, 1e-6)
 
 
-def simulate_split(pending, weights, linux_cps, win_cps, linux_ok=True, win_ok=True):
+def simulate_split(pending, weights, linux_cps, win_cps, linux_ok=True, win_ok=True,
+                   linux_start=None):
     """Predict the split by simulating both clocks with the real rules.
 
     Two clocks, t_lin and t_win: the machine whose clock is lower acts next. Linux pops
     the front chapter and moves its clock on; the PC looks at the back chapter and takes
     it only if it would still be beating Linux to the end of the book (see win_can_take).
-    When the PC may not take it, it takes nothing for the rest of the run.
+    When the PC may not take it, it takes nothing for the rest of the run. An endgame
+    handover is modelled too: when this PC runs dry first, it may take the chapter the
+    PC is still rendering, which is what keeps a slow PC from deciding the finish time.
     """
+    linux_start = LINUX_MODEL_LOAD if linux_start is None else linux_start
     queue = list(pending)
     split = {}
     t_lin = t_win = 0.0
     lin_rate = max(linux_cps, 1e-6)
     win_rate = max(win_cps, 1e-6)
+    pc_started = {}                        # chapter -> when the PC began it
     pc_done = not win_ok
     while queue:
         if not linux_ok and pc_done:
@@ -195,9 +252,25 @@ def simulate_split(pending, weights, linux_cps, win_cps, linux_ok=True, win_ok=T
         if win_can_take(weights[ch], remaining, win_rate, lin_rate, linux_dead=not linux_ok):
             queue.pop()
             split[ch] = "winpc"
+            pc_started[ch] = t_win
             t_win += weights[ch] / win_rate
         else:
             pc_done = True                 # it would lose the race: nothing more for it
+    # Endgame: this PC is free, the second PC is still on its last chapter. Is taking that
+    # chapter back quicker than waiting? (Same rule the running scheduler uses.)
+    if linux_ok and win_ok and pc_started and t_win > t_lin:
+        ch = max(pc_started)
+        began = pc_started[ch]
+        if began < t_lin:                  # still rendering when this PC ran dry
+            done = min(weights[ch], (t_lin - began) * win_rate)
+            left = max(0.0, weights[ch] - done)
+            pc_left = left / win_rate
+            lin_take = left / lin_rate + linux_start
+            if lin_take < pc_left * HANDOVER_FACTOR:
+                split[ch] = "linux"
+                freed = t_lin
+                t_lin = freed + lin_take
+                t_win = freed              # the PC goes idle at that moment
     return split, (t_lin if linux_ok else 0.0), (t_win if win_ok else 0.0)
 
 
@@ -218,24 +291,72 @@ class Scheduler:
     so two machines can never hold the same chapter."""
 
     def __init__(self, state, weights, counts, linux_cps, win_cps, run_linux, run_win,
-                 win_check=None, retry_s=300.0):
+                 win_check=None, retry_s=300.0, stop_pc=None, win_secs=None,
+                 win_rate_path=None, handover_poll=HANDOVER_POLL, linux_start=LINUX_MODEL_LOAD,
+                 linux_ok=True):
         self.state, self.weights, self.counts = state, weights, counts
         self.linux_cps, self.win_cps = linux_cps, win_cps
         self.run_linux, self.run_win = run_linux, run_win
         self.win_check = win_check or (lambda: True)
         self.retry_s = retry_s
+        self.stop_pc = stop_pc or (lambda: None)
+        self.win_secs = win_secs               # render-only seconds of the last PC chapter
+        self.win_rate_path = win_rate_path     # where to remember the PC's measured speed
+        self.handover_poll = handover_poll
+        self.linux_start = linux_start
         self.cond = threading.Condition(LOCK)
         self.inflight = {}            # chapter -> machine
-        self.linux_dead = False
+        self.stopping = None          # chapter being taken back from the PC
+        self.linux_dead = not linux_ok
         self.win_disabled = False
         self.win_online = True
         self.win_fails = 0
         self.threads = []
+        self._marks = {}              # machine -> (time, chars of its chapter done, chapter)
+        self._live = {}               # machine -> chars/s measured while it renders
+        self._saved_at = 0.0
+
+    # -- speeds --------------------------------------------------------
+    def tick(self):
+        """Turn each machine's chunk progress into a live speed, and save the PC's."""
+        now = time.monotonic()
+        with self.cond:
+            for name in ("linux", "winpc"):
+                m = self.state.machines[name]
+                ch, total = m.chapter, m.ch_total_chunks
+                if ch is None or not total:
+                    self._marks.pop(name, None)
+                    continue
+                chars = self.weights.get(ch, 0) * min(1.0, m.ch_done_chunks / total)
+                prev = self._marks.get(name)
+                if prev is None or prev[2] != ch:
+                    self._marks[name] = (now, chars, ch)
+                    continue
+                if chars > prev[1] and now - prev[0] >= LIVE_MIN_SPAN:
+                    self._live[name] = (chars - prev[1]) / (now - prev[0])
+                    self._marks[name] = (now, chars, ch)
+            if (self.win_rate_path and self._live.get("winpc")
+                    and now - self._saved_at >= WIN_RATE_TICK):
+                self._saved_at = now
+                save_rate(self._live["winpc"], self.win_rate_path)
+
+    def rate(self, name):
+        """What the machine is doing now, else what it last did, else the starting guess."""
+        self.tick()
+        live = self._live.get(name)
+        if live:
+            return live
+        return self.state.machines[name].rate or (self.win_cps if name == "winpc" else self.linux_cps)
 
     # -- queue ---------------------------------------------------------
     def claim_linux(self):
-        with self.cond:
-            while True:
+        """The next chapter for this PC. When nothing is left to claim but the second PC
+        is still on a chapter that would take it much longer than this PC would, that
+        chapter is taken back: the PC is stopped, it releases the chapter, and it lands
+        back at the front of the queue for this PC to finish (its chunks are salvaged)."""
+        while True:
+            stop_now = None
+            with self.cond:
                 if STOP.is_set() or self.linux_dead:
                     return None
                 if self.state.queue:
@@ -246,7 +367,39 @@ class Scheduler:
                     return ch
                 if not self.inflight:
                     return None
-                self.cond.wait(0.5)
+                if self.stopping is not None:
+                    self.cond.wait(0.5)          # the PC is letting go of it
+                    continue
+                stop_now = self.handover_plan()
+                if stop_now is None:
+                    self.cond.wait(self.handover_poll)
+                    continue
+                self.stopping = stop_now[0]
+            ch, pc_secs, lin_secs = stop_now
+            event("linux", f"chapter {ch} handed back to this pc "
+                           f"(pc needed ~{fmt_dur(pc_secs)}, this pc ~{fmt_dur(lin_secs)})")
+            try:
+                self.stop_pc()
+            except Exception as e:        # noqa: BLE001 - never let a stop kill the run
+                event("linux", f"could not stop the second PC: {e}")
+
+    def handover_plan(self):
+        """(chapter, seconds the PC still needs, seconds this PC would need) or None."""
+        with self.cond:
+            if self.state.queue or self.linux_dead:
+                return None
+            ch = next((c for c, who in self.inflight.items() if who == "winpc"), None)
+            if ch is None:
+                return None
+            m = self.state.machines["winpc"]
+            if m.chapter != ch or m.status not in ("loading", "rendering") or not m.ch_total_chunks:
+                return None
+            left = self.weights.get(ch, 0) * (1 - min(1.0, m.ch_done_chunks / m.ch_total_chunks))
+            pc_left = left / max(self.rate("winpc"), 1e-6)
+            lin_take = left / max(self.rate("linux"), 1e-6) + self.linux_start
+            if lin_take < pc_left * HANDOVER_FACTOR:
+                return ch, pc_left, lin_take
+            return None
 
     def linux_leftover(self):
         """Chars of the chapter Linux is rendering right now that are still missing."""
@@ -263,12 +416,13 @@ class Scheduler:
     def claim_win(self):
         with self.cond:
             while True:
-                if STOP.is_set() or self.win_disabled:
+                if STOP.is_set() or self.win_disabled or self.stopping is not None:
                     return None
                 if self.state.queue:
                     ch = self.state.queue[-1]
-                    if win_can_take(self.weights[ch], self.remaining_for_pc(), self.win_cps,
-                                    self.linux_cps, linux_dead=self.linux_dead):
+                    if win_can_take(self.weights[ch], self.remaining_for_pc(),
+                                    self.rate("winpc"), self.rate("linux"),
+                                    linux_dead=self.linux_dead):
                         self.state.queue.pop()
                         self.inflight[ch] = "winpc"
                         self.state.chapter_state[ch] = "winpc"
@@ -322,8 +476,10 @@ class Scheduler:
             if ok:
                 self.finish(ch, "linux", True)
                 self.linux_cps = self.weights[ch] / secs
+                self._live.pop("linux", None)
+                self._marks.pop("linux", None)
                 set_status("linux", status="idle", chapter=None,
-                           rate=round(self.weights[ch] / secs, 2), error="")
+                           rate=round(self.linux_cps, 2), error="")
                 event("linux", f"chapter {ch} done in {fmt_dur(secs)}")
             else:
                 self.linux_dead = True
@@ -374,11 +530,34 @@ class Scheduler:
                 break
             if result == "ok":
                 self.finish(ch, "winpc", True)
+                measured = self.win_secs() if self.win_secs else None
+                secs = max(measured or secs, 0.1)
                 self.win_cps = self.weights[ch] / secs
+                self._live.pop("winpc", None)
+                self._marks.pop("winpc", None)
                 self.win_fails = 0
+                if self.win_rate_path:
+                    save_rate(self.win_cps, self.win_rate_path)
                 set_status("winpc", status="idle", chapter=None, error="",
-                           rate=round(self.weights[ch] / secs, 2))
+                           rate=round(self.win_cps, 2))
                 event("winpc", f"chapter {ch} done in {fmt_dur(secs)}")
+                if self.stopping == ch:          # it beat us to it: nothing to take back
+                    self.stopping = None
+            elif result == "stopped":
+                # It let go of the chapter on request: back to the front of the queue for
+                # this PC. Its chunks were salvaged by run_win, so only the rest is rendered.
+                with self.cond:
+                    self.inflight.pop(ch, None)
+                    self.state.chapter_state[ch] = "pending"
+                    if ch not in self.state.queue:
+                        self.state.queue.insert(0, ch)
+                    self.stopping = None
+                    self._live.pop("winpc", None)
+                    self._marks.pop("winpc", None)
+                    self.cond.notify_all()
+                set_status("winpc", status="done", chapter=None, error="")
+                event("winpc", f"chapter {ch} released to this pc")
+                break
             else:
                 self.finish(ch, "winpc", False)
                 self.win_online = False
@@ -429,6 +608,9 @@ class Dual:
         self.ip = None
         self.win_ok = False
         self.win_why = ""
+        self.is_stopping = lambda: None    # main points this at the scheduler (handover)
+        self.on_progress = None            # ... and this at scheduler.tick (live speeds)
+        self.win_secs = None               # render-only seconds of the last PC chapter
         self.voice_sha = {Path(j["voice"]): j["voice_sha"] for j in jobs}
         self.chapter_jobs = defaultdict(list)
         for j in jobs:
@@ -450,6 +632,33 @@ class Dual:
     def chapter_done(self, ch):
         return all(j["id"] in self.have for j in self.chapter_jobs[ch])
 
+    def total_chunks(self):
+        return sum(len(v) for v in self.chapter_jobs.values())
+
+    def done_chunks(self):
+        """Chunks done: the cached ones plus the live progress of the chapters running now.
+
+        A machine counts its own chunks (ch_done_chunks); the ones already in the cache
+        for that chapter are subtracted, so a re-run or a pull can't count anything twice.
+        """
+        with LOCK:
+            done = len(self.have)
+            for name in ("linux", "winpc"):
+                m = STATE.machines.get(name) if STATE is not None else None
+                if m is None or m.chapter is None or not m.ch_done_chunks:
+                    continue
+                already = sum(1 for j in self.chapter_jobs.get(m.chapter, []) if j["id"] in self.have)
+                done += max(0, m.ch_done_chunks - already)
+            return min(done, self.total_chunks())
+
+    def sync_done(self):
+        """Publish the number the dashboard and render.sh read."""
+        done = self.done_chunks()
+        with LOCK:
+            if STATE is not None:
+                STATE.done_chunks = done
+        return done
+
     def weights(self):
         return {ch: sum(len(j["text"]) for j in js if j["id"] not in self.have)
                 for ch, js in self.chapter_jobs.items()}
@@ -459,8 +668,8 @@ class Dual:
             return
         try:
             Path(self.status_file).write_text(json.dumps(
-                {"out": str(self.out_dir), "done": len(self.have),
-                 "total": sum(len(v) for v in self.chapter_jobs.values())}))
+                {"out": str(self.out_dir), "done": self.done_chunks(),
+                 "total": self.total_chunks()}))
         except OSError:
             pass
 
@@ -481,6 +690,22 @@ class Dual:
 
     def win_ps(self, script, timeout=180):
         return second_pc.run_ps(self.cfg, self.ip, script, timeout=timeout)
+
+    def win_log_tail(self, ch, lines=25):
+        """The last lines of run_chapter.ps1's own log for this chapter, else ""."""
+        path = wps(wpath("out", self.book, f"ch{ch:03d}", "run.log"))
+        # OutputEncoding: the PC's console code page would otherwise turn the box-drawing
+        # of the progress banner into bytes that are not valid UTF-8 here.
+        script = ("try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }\n"
+                  f"$p = '{path}'\n"
+                  f"if (Test-Path -LiteralPath $p) {{ Get-Content -LiteralPath $p -Tail {int(lines)} -Encoding UTF8 }}")
+        try:
+            r = self.win_ps(script, timeout=60)
+        except Exception:
+            return ""
+        if r.returncode != 0:
+            return ""
+        return "\n".join(l.rstrip() for l in (r.stdout or "").splitlines() if l.strip())
 
     def win_py(self):
         return wps(wpath(".venv", "Scripts", "python.exe"))
@@ -662,6 +887,7 @@ class Dual:
             os.replace(f, self.chunks_dir / name)
         shutil.rmtree(stage, ignore_errors=True)
         self.refresh_have(ch)
+        self.sync_done()
         missing = [i for i in ids if i not in self.have]
         return not missing
 
@@ -762,6 +988,7 @@ class Dual:
             try:
                 proc = subprocess.Popen(self.linux_cmd(ch), stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                        encoding="utf-8", errors="replace",
                                         start_new_session=True, env=self.child_env)
             except OSError as e:
                 event("linux", f"cannot start the renderer: {e}")
@@ -771,6 +998,9 @@ class Dual:
                 fh.write(line)
                 fh.flush()
                 parse_line(line, "linux", ch)
+                self.sync_done()
+                if self.on_progress:
+                    self.on_progress()
                 if line.strip().startswith("Chapter ") or "chunks, " in line:
                     self.write_status()
             code = proc.wait()
@@ -792,16 +1022,35 @@ class Dual:
             fh.flush()
             try:
                 proc = subprocess.Popen(self.ssh_cmd(self.win_cmd(ch)), stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, text=True, bufsize=1)
+                                        stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                        encoding="utf-8", errors="replace")
             except OSError as e:
                 event("winpc", f"cannot reach the PC: {e}")
                 return "offline"
+            t_start = time.monotonic()
+            render_start = None
             for line in proc.stdout:
                 fh.write(line)
                 fh.flush()
                 parse_line(line, "winpc", ch)
+                self.sync_done()
+                if self.on_progress:
+                    self.on_progress()
+                if render_start is None and line.startswith("Device:"):
+                    render_start = time.monotonic()      # the model is loaded: rendering now
             code = proc.wait()
+            self.win_secs = max(time.monotonic() - (render_start or t_start), 1.0)
             fh.write(f"=== {now_ts()} chapter {ch} exit {code}\n")
+            if code != 0:
+                tail = self.win_log_tail(ch)
+                if tail:
+                    fh.write("--- PC log tail ---\n")
+                    fh.write(tail + "\n")
+                fh.flush()
+        if code != 0 and self.is_stopping() == ch:
+            self.pull(ch)             # salvage the chunks it did finish before letting go
+            self.fetch_report(ch)
+            return "stopped"
         self.fetch_report(ch)
         if code == 0:
             set_status("winpc", status="pulling")
@@ -813,7 +1062,11 @@ class Dual:
                 return "ok"
             event("winpc", f"chapter {ch}: chunks did not all arrive")
             return "fail"
-        event("winpc", f"chapter {ch}: exited {code}")
+        why = tail.strip().splitlines()[-1].strip() if tail.strip() else "no log on the PC"
+        if len(why) > 120:
+            why = why[:117] + "..."
+        set_status("winpc", error=f"chapter {ch}: exited {code} · {why}")
+        event("winpc", f"chapter {ch}: exited {code} · {why}")
         self.pull(ch)          # keep what it did finish
         return "offline" if code == 255 else "fail"
 
@@ -922,7 +1175,7 @@ def local_device():
     return "cpu"
 
 
-def print_dry(dual, weights, linux_cps, win_cps):
+def print_dry(dual, weights, linux_cps, win_cps, linux_src="file", win_src="file"):
     pending = [ch for ch in dual.chapters if not dual.chapter_done(ch)]
     total = sum(weights[ch] for ch in pending)
     print()
@@ -933,8 +1186,8 @@ def print_dry(dual, weights, linux_cps, win_cps):
     else:
         state = "not used: " + dual.win_why
     print(f"Second PC     : {state}")
-    print(f"Rates         : this pc {linux_cps:.1f} chars/s   second {win_cps:.1f} chars/s"
-          f"{'' if os.environ.get('FULLCAST_WIN_CPS') else ' (guess; FULLCAST_WIN_CPS overrides)'}")
+    print(f"Rates         : this pc {linux_cps:.1f} chars/s {rate_label(linux_src)}   "
+          f"second {win_cps:.1f} chars/s {rate_label(win_src)}")
     print(f"Pending       : {len(pending)} chapter(s), {total:,} chars "
           f"({len(dual.chapters) - len(pending)} already cached)")
     if not pending:
@@ -1003,8 +1256,10 @@ def main(argv=None):
     (out_dir / ".chunks").mkdir(exist_ok=True)
 
     dual = Dual(args, plan, jobs, out_dir, plan_path)
-    win_cps = float(os.environ.get("FULLCAST_WIN_CPS", "6") or 6)
-    linux_cps = float(RE.estimate_cps() or 15.0)
+    win_cps, win_src = initial_win_cps()
+    measured_linux = RE.estimate_cps()
+    linux_cps, linux_src = ((float(measured_linux), "file") if measured_linux
+                            else (15.0, "default"))
     retry_s = float(os.environ.get("FULLCAST_WIN_RETRY", "300") or 300)
     print(f"{plan.get('book') or plan_path.stem} -> {out_dir}", flush=True)
 
@@ -1028,7 +1283,7 @@ def main(argv=None):
     pending = [ch for ch in dual.chapters if not dual.chapter_done(ch)]
 
     if args.dry_run:
-        print_dry(dual, weights, linux_cps, win_cps)
+        print_dry(dual, weights, linux_cps, win_cps, linux_src, win_src)
         return 0
 
     # 12: one State object for the dashboard
@@ -1036,8 +1291,8 @@ def main(argv=None):
                   started=time.monotonic(), total_chapters=len(dual.chapters),
                   chapter_weight=weights, chapter_state={ch: ("pending" if ch in pending else "done")
                                                          for ch in dual.chapters},
-                  queue=list(pending), done_chunks=len(dual.have),
-                  total_chunks=sum(len(v) for v in dual.chapter_jobs.values()))
+                  queue=list(pending), done_chunks=0,
+                  total_chunks=dual.total_chunks())
     set_status("linux", status="loading", device=local_device())
     if dual.win_ok:
         set_status("winpc", status="idle", device=dual.label)
@@ -1047,21 +1302,33 @@ def main(argv=None):
     else:
         set_status("winpc", status="disabled", device=dual.label, error=dual.win_why)
 
+    dual.sync_done()          # whatever was already cached before this run
     counts = {ch: len(js) for ch, js in dual.chapter_jobs.items()}
 
     def window_linux(ch):
         ok = dual.run_linux(ch)
         dual.refresh_have(ch)
+        dual.sync_done()
         dual.write_status()
         return ok
 
     def window_win(ch):
         result = dual.run_win(ch)
+        dual.refresh_have()
+        dual.sync_done()
         dual.write_status()
         return result
 
+    def stop_pc():
+        set_status("winpc", status="pulling", error="")
+        dual.stop_remote()
+
     sched = Scheduler(STATE, weights, counts, linux_cps, win_cps, window_linux, window_win,
-                      win_check=dual.rejoin, retry_s=retry_s)
+                      win_check=dual.rejoin, retry_s=retry_s,
+                      stop_pc=stop_pc, win_secs=lambda: dual.win_secs,
+                      win_rate_path=SPEED_SECOND_PC)
+    dual.is_stopping = lambda: sched.stopping
+    dual.on_progress = sched.tick
     sched.win_online = dual.win_ok
     # a second PC that is configured but asleep keeps being re-checked and joins when it
     # wakes; one that was never set up (or only --local-only) stays out of this run
