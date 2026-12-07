@@ -19,7 +19,11 @@ kept short. The detail lives in the files below; read only the one for your job.
 
 - **Never start a render.** The user starts renders. `./render.sh <plan> --check`
   is fine (it only prints stats). The one exception is the pronunciation test
-  in `PLAN_WORKFLOW.md` 1.3.
+  in `PLAN_WORKFLOW.md` 1.3. The same goes for `render_dual.sh`: `--check` is
+  fine, a render is not.
+- **Second PC:** `render_dual.sh --setup` installs software on another computer;
+  run it only when the user asks. On that PC touch nothing outside `C:\fullcast`,
+  and never reboot it or change its settings.
 - **At most 4 helpers at once**, ACP delegates and subagents together. More
   runs the machine out of memory and crashes the terminal.
 - **Python:** `plan_tools.py` runs on system `python3`. Anything that imports
@@ -40,6 +44,8 @@ kept short. The detail lives in the files below; read only the one for your job.
 | `briefs/` | helper briefs plus `LABELLING_RULES.md` |
 | `plan_tools.py` | totext · extract · castvoices · verify · context · compare · prontest · build · stats |
 | `render.sh`, `render_engine.py` | launcher and XTTS-v2 renderer; voice-blends each chapter after rendering (`--no-blend` to skip) |
+| `render_dual.sh`, `dual_render.py`, `dual_dash.py` | two-PC version of `render.sh` (separate; `render.sh` is unchanged): splits chapters between this PC and a second PC, copies its chunks back, then joins and blends here |
+| `second_pc.py`, `windows/` | second-PC connection (`~/.config/full-cast-audiobooks/second_pc.json`), first-run setup wizard, and the scripts that run on the Windows PC |
 | `books/<slug>/` | one folder per book: text, labels, `book.json`, `plan.json`, `progress.md` |
 | `voices/`, `voices/VOICE_LIBRARY.md` | voice catalogue: clips in `voices/new/` (recent) and `voices/old/` (older), both searched by name (clips are git-ignored) |
 | `wav_merger/` | chapter merging, ACX mastering, M4B export |

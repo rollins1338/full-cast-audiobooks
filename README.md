@@ -95,6 +95,16 @@ and exports an **M4B with chapter markers**.
 
 </td>
 </tr>
+<tr>
+<td colspan="2" valign="top">
+
+### 🖥️ Two PCs, one book
+Got a second PC? `render_dual.sh` renders chapters on **both at once** and
+copies the second PC's audio back here, so the finished book lands in one
+folder. A first-run wizard walks you through connecting it.
+
+</td>
+</tr>
 </table>
 
 <br>
@@ -265,6 +275,58 @@ Categories=AudioVideo;Audio;
 
 </details>
 
+### 🖥️ Two PCs
+
+`render_dual.sh` is the two-PC version of `render.sh`; `render.sh` itself is
+unchanged and still renders on one PC. The second PC must run Windows 10 or 11
+on the same network, with 8 GB of RAM and about 10 GB free. An NVIDIA GPU makes
+it much faster, but the processor alone still takes chapters off this one.
+
+```bash
+./render_dual.sh --setup                          # once: connect the second PC
+./render_dual.sh books/<slug>/plan.json --check   # predicted split, renders nothing
+./render_dual.sh books/<slug>/plan.json           # render on both
+```
+
+The first time you run it with no second PC set up, it offers the wizard.
+You paste one PowerShell block on the second PC to turn on SSH, type its
+password once so this PC can set up a key, and the wizard installs everything
+into `C:\fullcast` on the second PC: Python 3.11 if it's missing, the voice
+engine, ffmpeg and the XTTS model. Nothing else on that PC changes.
+
+**How the work is split:** this PC takes chapters from the front of the book
+and the second PC from the back, one chapter at a time, so no chapter is ever
+rendered twice. Near the end the second PC only takes a chapter it can finish
+before this PC would, so the slower machine never holds up the book. Before the
+second PC renders anything, both PCs work out the file name of every line and
+must agree exactly; if they don't, the run stays on this PC.
+
+**Where the files go:** each chapter the second PC finishes is copied back into
+`output/<book>/.chunks/` here and checked. When every chapter is in, this PC
+joins them and runs the voice blend, so `output/<book>/` ends up exactly as a
+one-PC render would leave it.
+
+**When something goes wrong:**
+
+| What happens | What it does |
+| --- | --- |
+| The second PC is off or asleep at the start | Starts on this PC and checks again every 5 minutes; the second PC joins when it's back |
+| The second PC drops out mid-chapter | That chapter goes back in the queue; its finished lines are copied over when the PC returns |
+| The second PC fails 3 times in a row while online | It's left out for the rest of the run |
+| This PC crashes on a chapter | Retries it; if it keeps failing, the second PC takes the rest |
+| You press Ctrl+C | Both PCs pause; run the same command again to resume |
+| Anything still missing at the end | Rendered on this PC in the final pass |
+
+It takes the same `--chapters`, `--out`, `--plain`, `--no-blend` and `-y`
+options as `render.sh`, plus `--local-only` (ignore the second PC for this run)
+and `--setup`. `--audition`, `--voice` and `--format` stay in `render.sh`. Logs
+are in `output/<book>/dual_linux.log` and `dual_winpc.log`. The connection lives
+in `~/.config/full-cast-audiobooks/second_pc.json`; if the second PC gets a new
+address from your router, it's found again by its network card's MAC address.
+
+For a desktop icon, use the entry above with `Name=Render Audiobook (2 PCs)`,
+`render_dual.sh` in `Exec` and `assets/logo_dual.svg` as the `Icon`.
+
 <br>
 
 ## 🧠 Planning a book
@@ -356,6 +418,9 @@ For best results, use 30–60 s of clean, solo speech with no music.
 full-cast-audiobooks/
 ├── 🎬 render.sh              launcher: dashboard, resume, auto-restart
 ├── 🔊 render_engine.py       XTTS-v2 renderer behind render.sh
+├── 🖥️ render_dual.sh         two-PC launcher; dual_render.py splits the chapters, dual_dash.py draws it
+├── 🔌 second_pc.py           second-PC connection, discovery and setup wizard
+├── 🪟 windows/               scripts that run on the second PC (setup, per-chapter run, id check)
 ├── 🤖 AGENTS.md              rules every agent loads, and which doc to read
 ├── 🧠 PLAN_WORKFLOW.md       how the model turns a book into plan.json
 ├── 📝 briefs/                short briefs for the scout, worker and reviewer helpers
