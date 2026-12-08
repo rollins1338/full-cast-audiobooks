@@ -451,6 +451,217 @@ pub fn loudnorm_apply_command(
     Ok(cmd)
 }
 
+// ── Steps ─────────────────────────────────────────────────────────
+//
+// do_merge reports one percentage for the whole WAV. These are its slices:
+// conversions 5–12, join 12–70 (12–98 without loudness), measure 70–82,
+// master 82–98. merge_step turns that back into (step, % within the step).
+
+pub const CONVERT_RANGE: (f64, f64) = (5.0, 12.0);
+
+/// The slice of the convert step that conversion `done` of `count` fills.
+pub fn convert_range(done: usize, count: usize) -> (f64, f64) {
+    let (lo, hi) = CONVERT_RANGE;
+    let width = (hi - lo) / count.max(1) as f64;
+    (lo + width * done as f64, lo + width * (done + 1) as f64)
+}
+
+pub fn merge_step(pct: f64, has_convert: bool, do_loudnorm: bool) -> (&'static str, f64) {
+    let within = |lo: f64, hi: f64| (((pct - lo) / (hi - lo)) * 100.0).clamp(0.0, 100.0);
+    if pct < 12.0 {
+        if has_convert {
+            return ("convert", within(CONVERT_RANGE.0, CONVERT_RANGE.1));
+        }
+        return ("join", 0.0);
+    }
+    if !do_loudnorm {
+        return ("join", within(12.0, 98.0));
+    }
+    if pct < 70.0 {
+        ("join", within(12.0, 70.0))
+    } else if pct < 82.0 {
+        ("measure", within(70.0, 82.0))
+    } else {
+        ("master", within(82.0, 98.0))
+    }
+}
+
+// ── Fast loudness measurement ─────────────────────────────────────
+//
+// loudnorm's own pass 1 resamples everything to 192 kHz on one core (~9x
+// realtime). The EBU R128 meter gives the same integrated loudness, threshold
+// and LRA at the file's own rate, and the true peak can be scanned in chunks on
+// every core, so pass 1 runs ~10x faster. When the numbers say loudnorm would
+// pick its linear mode anyway, pass 2 is the same plain gain, applied without
+// loudnorm's 192 kHz round trip. Anything else falls back to the exact
+// two-pass loudnorm.
+
+/// Safety margin under the true-peak ceiling before the fast path is trusted:
+/// the meter reports one decimal, loudnorm two.
+pub const FAST_TP_MARGIN: f64 = 0.1;
+
+/// Command 0 measures integrated loudness, threshold and LRA over the whole
+/// file; the rest scan true peak over overlapping chunks, one per core.
+/// `meta_path` (when given) receives the meter's running integrated loudness at full
+/// precision; the summary only prints one decimal.
+pub fn fast_measure_commands(
+    ffmpeg: &str,
+    input_path: &str,
+    total_dur: f64,
+    chunks: usize,
+    meta_path: Option<&str>,
+) -> Vec<Vec<String>> {
+    let lead_filter = match meta_path {
+        Some(meta) => format!(
+            "ebur128=metadata=1:framelog=quiet,ametadata=mode=print:key=lavfi.r128.I:file={}",
+            meta
+        ),
+        None => "ebur128=framelog=quiet".to_string(),
+    };
+    let mut cmds = vec![vec![
+        ffmpeg.to_string(),
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-i".into(),
+        input_path.into(),
+        "-af".into(),
+        lead_filter,
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ]];
+    let chunks = chunks.max(1);
+    let size = total_dur / chunks as f64;
+    for k in 0..chunks {
+        // one second of overlap each side, so no inter-sample peak at a seam is missed
+        let start = (k as f64 * size - 1.0).max(0.0);
+        let mut cmd = vec![
+            ffmpeg.to_string(),
+            "-hide_banner".into(),
+            "-nostats".into(),
+            "-ss".into(),
+            format!("{:.3}", start),
+        ];
+        if k + 1 < chunks {
+            cmd.push("-t".into());
+            cmd.push(format!("{:.3}", size + 2.0));
+        }
+        cmd.extend([
+            "-i".into(),
+            input_path.into(),
+            "-af".into(),
+            "ebur128=peak=true:framelog=quiet".into(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ]);
+        cmds.push(cmd);
+    }
+    cmds
+}
+
+/// What the EBU R128 meter printed in its last `Summary:` block.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct R128 {
+    pub i: Option<f64>,
+    pub thresh: Option<f64>,
+    pub lra: Option<f64>,
+    pub peak: Option<f64>,
+}
+
+pub fn parse_ebur128_summary(lines: &[String]) -> R128 {
+    let start = lines.iter().rposition(|l| l.trim_start().starts_with("Summary:")).unwrap_or(0);
+    let mut out = R128::default();
+    let mut after_i = false;
+    let value = |l: &str| -> Option<f64> { l.split(':').nth(1)?.split_whitespace().next()?.parse().ok() };
+    for raw in &lines[start..] {
+        let l = raw.trim();
+        if l.starts_with("I:") {
+            out.i = value(l);
+            after_i = true;
+        } else if l.starts_with("Threshold:") && after_i && out.thresh.is_none() {
+            out.thresh = value(l);
+        } else if l.starts_with("LRA:") {
+            out.lra = value(l);
+        } else if l.starts_with("Peak:") {
+            out.peak = value(l);
+        }
+    }
+    out
+}
+
+/// Where the full-precision loudness readings go: the cache folder, by a name that
+/// needs no escaping inside a filter argument. None when the path would need it.
+fn loudness_meta_path() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let dir = PathBuf::from(home).join(".cache/wav-forge");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("r128-{}-{}.txt", std::process::id(), temp_token()));
+    let text = path.to_string_lossy();
+    if text.chars().any(|c| ":,;'\\[]=\"".contains(c) || c.is_whitespace()) {
+        return None;
+    }
+    Some(path)
+}
+
+/// The last `lavfi.r128.I=` value in the readings file (only its tail is read).
+fn last_r128_i(path: &Path) -> Option<f64> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(4096))).ok()?;
+    let mut tail = String::new();
+    file.read_to_string(&mut tail).ok()?;
+    tail.lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("lavfi.r128.I=")?.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > -70.0)
+}
+
+/// loudnorm's own test for linear mode (af_loudnorm.c), with a small margin under
+/// the peak ceiling. Returns the gain in dB when a plain gain change is exactly what
+/// loudnorm would do.
+pub fn linear_gain(m: &R128, acx: bool) -> Option<f64> {
+    let (target_i, target_lra, target_tp) = loudnorm_targets(acx);
+    let target_tp: f64 = target_tp.parse().ok()?;
+    let (i, thresh, lra, tp) = (m.i?, m.thresh?, m.lra?, m.peak?);
+    if !(i.is_finite() && thresh.is_finite() && lra.is_finite() && tp.is_finite()) {
+        return None;
+    }
+    // loudnorm refuses linear mode on these sentinel values too
+    if tp >= 99.0 || thresh <= -70.0 || lra == 0.0 || i == 0.0 {
+        return None;
+    }
+    let offset = target_i as f64 - i;
+    if tp + offset <= target_tp - FAST_TP_MARGIN && lra <= target_lra as f64 {
+        Some(offset)
+    } else {
+        None
+    }
+}
+
+/// Pass 2 on the fast path: the gain loudnorm's linear mode would apply.
+pub fn gain_apply_command(
+    ffmpeg: &str,
+    input_path: &str,
+    output_path: &str,
+    options: &MergeOptions,
+    gain_db: f64,
+) -> Result<Vec<String>, String> {
+    let mut cmd: Vec<String> = vec![
+        ffmpeg.into(),
+        "-y".into(),
+        "-i".into(),
+        input_path.into(),
+        "-af".into(),
+        format!("volume={:.3}dB", gain_db),
+    ];
+    cmd.extend(output_args(options, output_path)?);
+    Ok(cmd)
+}
+
 /// `export_m4b`'s encode command.
 pub fn m4b_command(ffmpeg: &str, wav_path: &str, meta_path: &str, bitrate: u32, out: &str) -> Vec<String> {
     vec![
@@ -642,6 +853,30 @@ pub trait Runner {
     ) -> (i32, Vec<String>);
 
     fn quiet(&mut self, cmd: &[String]) -> Result<(), String>;
+
+    /// Runs `cmds` side by side and returns each one's (exit code, stderr lines).
+    /// `cmds[0]` leads: it drives the progress bar and takes the longest. The
+    /// default runs them one after another, which is what the test runners want.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_parallel(
+        &mut self,
+        cmds: &[Vec<String>],
+        total: f64,
+        pct: (f64, f64),
+        progress: ProgressCb,
+        log: LogCb,
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<(i32, Vec<String>)> {
+        let mut out = Vec::new();
+        for (index, cmd) in cmds.iter().enumerate() {
+            let (t, p) = if index == 0 { (total, pct) } else { (0.0, (pct.1, pct.1)) };
+            out.push(self.execute(cmd, t, p, true, progress, log, cancel));
+            if is_cancelled(cancel) {
+                break;
+            }
+        }
+        out
+    }
 }
 
 /// Spawns FFmpeg for real, streams `-progress` from stdout, honours cancel within
@@ -782,6 +1017,70 @@ impl Runner for RealRunner {
         } else {
             Err(String::from_utf8_lossy(&output.stderr).to_string())
         }
+    }
+
+    fn execute_parallel(
+        &mut self,
+        cmds: &[Vec<String>],
+        total: f64,
+        pct: (f64, f64),
+        progress: ProgressCb,
+        log: LogCb,
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<(i32, Vec<String>)> {
+        if cmds.is_empty() {
+            return Vec::new();
+        }
+        // Start the side jobs first, each collecting its own stderr.
+        let mut side: Vec<Option<(std::process::Child, std::thread::JoinHandle<String>)>> = Vec::new();
+        for cmd in &cmds[1..] {
+            let spawned = Command::new(&cmd[0])
+                .args(&cmd[1..])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn();
+            side.push(spawned.ok().and_then(|mut child| {
+                let err = child.stderr.take()?;
+                let reader = std::thread::spawn(move || {
+                    let mut buf = String::new();
+                    let _ = BufReader::new(err).read_to_string(&mut buf);
+                    buf
+                });
+                Some((child, reader))
+            }));
+        }
+
+        // The lead runs here with live progress and cancel.
+        let lead = self.execute(&cmds[0], total, pct, true, progress, log, cancel);
+
+        let mut out = vec![lead];
+        for job in side {
+            let Some((mut child, reader)) = job else {
+                out.push((-1, vec!["could not start ffmpeg".into()]));
+                continue;
+            };
+            let code = loop {
+                if is_cancelled(cancel) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break -1;
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.code().unwrap_or(-1),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                    Err(_) => break -1,
+                }
+            };
+            let text = reader.join().unwrap_or_default();
+            let lines = text
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            out.push((code, lines));
+        }
+        out
     }
 }
 
@@ -1089,6 +1388,7 @@ fn convert_input(
     input: &Input,
     base: (u32, u32, u32),
     temp: &str,
+    pct: (f64, f64),
     progress: ProgressCb,
     log: LogCb,
     cancel: Option<&AtomicBool>,
@@ -1109,7 +1409,7 @@ fn convert_input(
         "auto".into(),
         temp.to_string(),
     ];
-    let (rc, err_lines) = runner.execute(&cmd, 0.0, (0.0, 0.0), true, progress, log, cancel);
+    let (rc, err_lines) = run_capture_live(runner, &cmd, input.duration, pct, progress, log, cancel);
     if is_cancelled(cancel) {
         return Ok(());
     }
@@ -1216,6 +1516,12 @@ pub fn do_merge(
         let base = base_format(inputs);
         let mut concat_paths: Vec<String> = inputs.iter().map(|i| i.path.clone()).collect();
         if options.auto_convert && options.crossfade_ms == 0 {
+            let odd = inputs
+                .iter()
+                .filter(|i| (i.framerate, i.channels as u32, i.sampwidth as u32) != base)
+                .count()
+                .max(1);
+            let mut done = 0usize;
             for (index, input) in inputs.iter().enumerate() {
                 let format = (input.framerate, input.channels as u32, input.sampwidth as u32);
                 if format == base {
@@ -1237,6 +1543,7 @@ pub fn do_merge(
                     input,
                     base,
                     &temp.to_string_lossy(),
+                    convert_range(done, odd),
                     progress,
                     log,
                     cancel,
@@ -1247,6 +1554,7 @@ pub fn do_merge(
                 }
                 converted_paths.push(temp.clone());
                 concat_paths[index] = temp.to_string_lossy().to_string();
+                done += 1;
             }
         }
 
@@ -1514,14 +1822,94 @@ fn loudnorm_two_pass(
     cancel: Option<&AtomicBool>,
 ) -> (bool, String) {
     let acx = options.acx_master;
+    call_status(status, "Measuring loudness...");
+    progress(70.0, None, None, None, None);
+
+    // Fast path: measure on every core, then a plain gain if loudnorm would pick
+    // its linear mode anyway. Same loudness and peaks; nothing else touches the audio.
+    let chunks = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1))
+        .unwrap_or(3)
+        .clamp(1, 15);
+    let meta = loudness_meta_path();
+    let meta_text = meta.as_ref().map(|p| p.to_string_lossy().to_string());
+    let cmds = fast_measure_commands(ffmpeg, input_path, total_dur, chunks, meta_text.as_deref());
+    let results = runner.execute_parallel(&cmds, total_dur, (70.0, 82.0), progress, log, cancel);
+    let precise_i = meta.as_deref().and_then(last_r128_i);
+    if let Some(path) = &meta {
+        let _ = std::fs::remove_file(path);
+    }
+    if is_cancelled(cancel) {
+        return (false, "Cancelled".into());
+    }
+    let mut measured = R128::default();
+    let all_ok = results.len() == cmds.len() && results.iter().all(|(rc, _)| *rc == 0);
+    if all_ok {
+        let whole = parse_ebur128_summary(&results[0].1);
+        let peaks: Vec<f64> = results[1..]
+            .iter()
+            .filter_map(|(_, lines)| parse_ebur128_summary(lines).peak)
+            .collect();
+        measured = R128 {
+            peak: if peaks.len() == results.len() - 1 {
+                peaks.into_iter().reduce(f64::max)
+            } else {
+                None
+            },
+            // full precision when the readings file has it; agrees with the summary
+            i: match (precise_i, whole.i) {
+                (Some(p), Some(rounded)) if (p - rounded).abs() <= 0.051 => Some(p),
+                _ => whole.i,
+            },
+            ..whole
+        };
+    }
+    if let Some(gain) = linear_gain(&measured, acx) {
+        log(
+            &format!(
+                "Loudness: {:.2} LUFS, true peak {:.1} dBTP, range {:.1} LU → {:+.2} dB gain (loudnorm's linear mode)",
+                measured.i.unwrap_or(0.0),
+                measured.peak.unwrap_or(0.0),
+                measured.lra.unwrap_or(0.0),
+                gain
+            ),
+            "muted",
+        );
+        call_status(status, "Applying loudness correction...");
+        let cmd = match gain_apply_command(ffmpeg, input_path, output_temp_path, options, gain) {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                log(&format!("\n✗ ERROR: {}", e), "error");
+                return (false, e);
+            }
+        };
+        let (rc, err_lines) = run_live(runner, &cmd, total_dur, (82.0, 98.0), progress, log, cancel);
+        if rc != 0 {
+            log(&format!("✗ Loudness pass failed with code {}:", rc), "error");
+            for line in err_lines.iter().rev().take(14).collect::<Vec<_>>().into_iter().rev() {
+                log(&format!("  {}", line), "muted");
+            }
+            return (false, err_lines.join("\n"));
+        }
+        return (true, String::new());
+    }
+    if all_ok && measured.i.is_some() {
+        log(
+            "Peaks or loudness range need loudnorm's limiter, so it measures again in its own (slower) way.",
+            "info",
+        );
+    } else {
+        log("The quick loudness measurement didn't finish, so loudnorm measures instead (slower).", "warning");
+    }
+
+    // The measure step is done; loudnorm's own passes both belong to mastering.
     call_status(status, "Analyzing loudness (pass 1 of 2)...");
     let analysis_cmd = loudnorm_analysis_command(ffmpeg, input_path, acx);
-    progress(70.0, None, None, None, None);
     let (rc, err_lines) = run_capture_live(
         runner,
         &analysis_cmd,
         total_dur,
-        (70.0, 82.0),
+        (82.0, 90.0),
         progress,
         log,
         cancel,
@@ -1553,7 +1941,7 @@ fn loudnorm_two_pass(
         runner,
         &cmd,
         total_dur,
-        (82.0, 98.0),
+        (90.0, 98.0),
         progress,
         log,
         cancel,
@@ -2137,6 +2525,16 @@ mod tests {
             }
         }
 
+        // The quick EBU R128 measurement is Rust-only. This runner's fake output
+        // can't be read as a meter summary, so the merge falls back to loudnorm's
+        // own two passes, and those must still be exactly Python's.
+        for (name, case) in rust["cases"].as_object_mut().unwrap() {
+            let cmds = case["commands"].as_array_mut().unwrap();
+            let before = cmds.len();
+            cmds.retain(|c| !c.as_array().unwrap().iter().any(|a| a.as_str().unwrap_or("").contains("ebur128")));
+            let loudness = cmds.iter().any(|c| c.to_string().contains("loudnorm"));
+            assert_eq!(before != cmds.len(), loudness, "case '{}': quick measurement ran iff loudness is on", name);
+        }
         let rust_cases = rust["cases"].as_object().unwrap();
         let python_cases = python["cases"].as_object().unwrap();
         for name in python_cases.keys() {
@@ -3050,6 +3448,125 @@ mod tests {
             !Path::new(&wav).with_extension("m4b").exists(),
             "a cancelled export must not publish"
         );
+    }
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn overall_percent_maps_back_to_steps() {
+        assert_eq!(merge_step(5.0, true, true), ("convert", 0.0));
+        assert_eq!(merge_step(8.5, true, true), ("convert", 50.0));
+        assert_eq!(merge_step(5.0, false, true), ("join", 0.0));
+        assert_eq!(merge_step(41.0, true, true), ("join", 50.0));
+        assert_eq!(merge_step(55.0, false, false), ("join", 50.0));
+        assert_eq!(merge_step(76.0, false, true), ("measure", 50.0));
+        assert_eq!(merge_step(90.0, false, true), ("master", 50.0));
+        assert_eq!(merge_step(98.0, false, true), ("master", 100.0));
+        assert_eq!(convert_range(0, 2), (5.0, 8.5));
+        assert_eq!(convert_range(1, 2), (8.5, 12.0));
+    }
+
+    #[test]
+    fn ebur128_summary_is_read() {
+        let text = "[Parsed_ebur128_0 @ 0x1] t: 9.9 M: -40.0 S: -40.1 I: -41.0 LUFS LRA: 0.0 LU\n\
+            [Parsed_ebur128_0 @ 0x1] Summary:\n\n  Integrated loudness:\n    I:         -40.8 LUFS\n    Threshold: -50.8 LUFS\n\n\
+            Loudness range:\n    LRA:         0.1 LU\n    Threshold: -60.8 LUFS\n    LRA low:   -40.9 LUFS\n    LRA high:  -40.8 LUFS\n\n\
+            True peak:\n    Peak:      -29.4 dBFS";
+        let m = parse_ebur128_summary(&lines(text));
+        assert_eq!(m, R128 { i: Some(-40.8), thresh: Some(-50.8), lra: Some(0.1), peak: Some(-29.4) });
+        assert_eq!(parse_ebur128_summary(&lines("garbage")), R128::default());
+    }
+
+    #[test]
+    fn linear_gain_follows_loudnorms_own_rule() {
+        let m = |i: f64, tp: f64, lra: f64| R128 { i: Some(i), thresh: Some(i - 10.0), lra: Some(lra), peak: Some(tp) };
+        // ACX: -20 LUFS, -3 dBTP, LRA 11
+        assert_eq!(linear_gain(&m(-24.0, -8.0, 6.0), true), Some(4.0));
+        assert_eq!(linear_gain(&m(-16.5, -1.0, 6.0), true), Some(-3.5)); // turning down is always linear
+        assert_eq!(linear_gain(&m(-24.0, -5.0, 6.0), true), None, "peaks would pass -3 dBTP");
+        assert_eq!(linear_gain(&m(-24.0, -7.0, 6.0), true), None, "on the ceiling: inside the safety margin");
+        assert!(linear_gain(&m(-24.0, -7.2, 6.0), true).is_some());
+        assert_eq!(linear_gain(&m(-24.0, -8.0, 11.5), true), None, "range too wide for linear mode");
+        assert_eq!(linear_gain(&m(-24.0, -8.0, 0.0), true), None, "loudnorm's LRA sentinel");
+        assert_eq!(linear_gain(&R128 { peak: None, ..m(-24.0, -8.0, 6.0) }, true), None);
+        // plain normalize: -23 LUFS, -1.5 dBTP
+        assert_eq!(linear_gain(&m(-26.0, -6.0, 6.0), false), Some(3.0));
+    }
+
+    /// Speech-like level changes (LRA > 0) take the quick path, and land on ACX's
+    /// numbers exactly like loudnorm's linear mode would.
+    #[test]
+    fn acx_quick_path_hits_the_targets() {
+        let base = test_base("acx-fast");
+        let dir = base.join("in");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut inputs = Vec::new();
+        for (k, name) in ["Chapter 01.wav", "Chapter 02.wav"].iter().enumerate() {
+            let path = dir.join(name);
+            let status = Command::new("ffmpeg")
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!(
+                    "sine=frequency={}:duration=20:sample_rate=24000,volume='0.04+0.03*abs(sin(2*PI*t*0.4))':eval=frame",
+                    200 + k * 50
+                ))
+                .args(["-c:a", "pcm_s16le"])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            inputs.push(Input {
+                name: name.to_string(),
+                path: path.to_string_lossy().to_string(),
+                duration: 20.0,
+                channels: 1,
+                sampwidth: 2,
+                framerate: 24000,
+            });
+        }
+        let out_dir = base.join("out");
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let options = MergeOptions { acx_master: true, ..MergeOptions::default() };
+        let mut runner = RealRunner;
+        let mut seen: Vec<f64> = Vec::new();
+        let mut progress = |pct: f64, _: Option<f64>, _: Option<f64>, _: Option<f64>, _: Option<f64>| seen.push(pct);
+        let mut logged: Vec<String> = Vec::new();
+        let mut log = |m: &str, _: &str| logged.push(m.to_string());
+        let output = out_dir.join("merged_output.wav");
+        let (ok, wav, _) = do_merge(
+            &mut runner,
+            Some(&ffmpeg_bin()),
+            &inputs,
+            &output.to_string_lossy(),
+            &options,
+            &mut progress,
+            &mut log,
+            None,
+            None,
+        );
+        assert!(ok, "merge failed: {}\n{}", wav, logged.join("\n"));
+        assert!(
+            logged.iter().any(|l| l.contains("loudnorm's linear mode")),
+            "expected the quick path:\n{}",
+            logged.join("\n")
+        );
+        assert!(!logged.iter().any(|l| l.contains("Analyzing loudness")));
+        let check = Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-i", &wav, "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        let m = parse_ebur128_summary(&lines(&String::from_utf8_lossy(&check.stderr)));
+        let (i, tp) = (m.i.unwrap(), m.peak.unwrap());
+        assert!((i + 20.0).abs() <= 0.1, "integrated loudness {} should be -20 LUFS", i);
+        assert!(tp <= -3.0, "true peak {} must stay under -3 dBTP", tp);
+        let mut previous = 0.0;
+        for pct in &seen {
+            assert!(*pct >= previous - 0.001, "progress went backwards: {:?}", seen);
+            previous = *pct;
+        }
+        assert_eq!(dot_files(&out_dir), Vec::<String>::new());
     }
 
     /// B6-3: with a crossfade the expected length already has the overlaps taken

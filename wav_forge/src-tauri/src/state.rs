@@ -122,6 +122,13 @@ pub struct FileJson {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct StepJson {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StateJson {
     pub files: Vec<FileJson>,
     pub count: usize,
@@ -146,6 +153,12 @@ pub struct StateJson {
     pub last_wav: String,
     pub m4b_output: String,
     pub ffmpeg_found: bool,
+    /// The steps this run does, in order, and where it is in them.
+    pub steps: Vec<StepJson>,
+    pub step: String,
+    pub step_progress: f64,
+    pub step_elapsed: Option<f64>,
+    pub step_total: Option<f64>,
 }
 
 /// `format_progress_detail` from wav_web.py.
@@ -238,6 +251,11 @@ pub struct AppState {
     pub cancel: Option<Arc<AtomicBool>>,
     pub ffmpeg: Option<String>,
     pub merge_options: MergeOptions,
+    pub steps: Vec<StepJson>,
+    pub step: String,
+    pub step_progress: f64,
+    pub step_elapsed: Option<f64>,
+    pub step_total: Option<f64>,
 }
 
 impl Default for AppState {
@@ -262,6 +280,11 @@ impl Default for AppState {
             cancel: None,
             ffmpeg: crate::engine::find_ffmpeg(&root),
             merge_options: MergeOptions::default(),
+            steps: Vec::new(),
+            step: String::new(),
+            step_progress: 0.0,
+            step_elapsed: None,
+            step_total: None,
         }
     }
 }
@@ -337,6 +360,11 @@ impl AppState {
             last_wav: self.last_wav.clone(),
             m4b_output: self.m4b_output.clone(),
             ffmpeg_found: self.ffmpeg.is_some(),
+            steps: self.steps.clone(),
+            step: self.step.clone(),
+            step_progress: self.step_progress,
+            step_elapsed: self.step_elapsed,
+            step_total: self.step_total,
         }
     }
 

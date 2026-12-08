@@ -115,6 +115,7 @@ SWITCHES.forEach(id => {
     if (on && id === "crossfade") setSwitch("gap", false);
     syncPaired();
     saveSettings();
+    if (!state.running) renderProgress();   // the planned steps follow the switches
   });
 });
 document.querySelectorAll(".label[data-for]").forEach(l => l.addEventListener("click", () => $(l.dataset.for).click()));
@@ -239,48 +240,166 @@ function setMergeLabel(text, iconName) {
   }, 120);
 }
 
+/* ---------- steps ---------- */
+// What a merge with the current list and settings would do: shown before the first run.
+function plannedSteps() {
+  const files = state.files || [];
+  const key = f => `${f.sampleRate}/${f.channels}/${f.bits}`;
+  const counts = new Map();
+  files.forEach(f => counts.set(key(f), (counts.get(key(f)) || 0) + 1));
+  let base = null, best = 0;
+  files.forEach(f => { const n = counts.get(key(f)); if (n > best) { best = n; base = key(f); } });
+  const xfade = isOn("crossfade");
+  const odd = isOn("autoConvert") && !xfade ? files.filter(f => key(f) !== base).length : 0;
+  const n = files.length;
+  const steps = [];
+  if (odd) steps.push({ id: "convert", label: `Convert ${odd} ${odd === 1 ? "file" : "files"}` });
+  steps.push({ id: "join", label: `${xfade ? "Crossfade" : "Join"} ${n} ${n === 1 ? "chapter" : "chapters"}` });
+  if (isOn("acx") || isOn("normalizeMaster")) {
+    steps.push({ id: "measure", label: "Measure loudness" });
+    steps.push({ id: "master", label: isOn("acx") ? "Master for ACX" : "Normalize loudness" });
+  }
+  if (isOn("m4b")) steps.push({ id: "m4b", label: "Encode M4B" });
+  return steps;
+}
+const DOING = { convert: "Converting", join: "Joining chapters", measure: "Measuring loudness", master: "Mastering for ACX", m4b: "Encoding M4B" };
+function doing(step) {
+  if (step.id === "join" && step.label.startsWith("Crossfade")) return "Crossfading chapters";
+  if (step.id === "master" && !step.label.includes("ACX")) return "Normalizing loudness";
+  return DOING[step.id] || step.label;
+}
+function fmtClock(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  return `${Math.floor(sec / 3600)}:${String(Math.floor(sec / 60) % 60).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+}
+
+let stepKey = "";
+const stepEls = new Map();      // id -> element
+const shown = new Map();        // id -> displayed percent (eased toward target)
+const target = new Map();       // id -> percent the backend reported
+const lengths = new Map();      // id -> { elapsed, total } last seen
+let easing = 0;
+
+function buildSteps(steps) {
+  const key = steps.map(st => st.id + ":" + st.label).join("|");
+  if (key === stepKey) return;
+  stepKey = key;
+  const box = $("steps");
+  box.innerHTML = "";
+  stepEls.clear();
+  steps.forEach((st, i) => {
+    const el = document.createElement("div");
+    el.className = "st pend";
+    el.innerHTML = `<div class="st-hd"><span class="st-ic"></span><span class="st-lb"></span><span class="st-pc"></span></div>` +
+      `<div class="st-tr"><div class="st-fl"></div><div class="st-edge"></div><div class="st-ind"></div></div><div class="st-sub"></div>`;
+    el.querySelector(".st-lb").textContent = st.label;
+    el.dataset.n = i + 1;
+    box.appendChild(el);
+    stepEls.set(st.id, el);
+  });
+}
+
+function setStepClass(el, cls) {
+  if (el.dataset.cls === cls) return;
+  el.dataset.cls = cls;
+  el.className = "st " + cls;
+  const ic = el.querySelector(".st-ic");
+  ic.innerHTML = cls === "done" ? icon("check") : cls === "fail" ? icon("clear") : cls === "stop" ? "–" : cls.startsWith("act") ? "" : el.dataset.n;
+}
+
+function tickSteps() {
+  let moving = false;
+  stepEls.forEach((el, id) => {
+    const goal = target.get(id) || 0;
+    let v = shown.get(id) || 0;
+    const gap = goal - v;
+    // ease toward the backend's figure; snap back down instantly (a new run)
+    v = gap < 0 || reduceMotion ? goal : v + gap * 0.16;
+    if (Math.abs(goal - v) < 0.05) v = goal; else moving = true;
+    shown.set(id, v);
+    el.querySelector(".st-fl").style.transform = `scaleX(${v / 100})`;
+    el.querySelector(".st-edge").style.left = `${v}%`;
+    if (el.classList.contains("act")) el.querySelector(".st-pc").textContent = `${Math.floor(v)}%`;
+  });
+  easing = moving ? requestAnimationFrame(tickSteps) : 0;
+}
+
+let lastRunning = false;
 function renderProgress() {
   const s = state;
   const stage = s.stage || "idle";
-  const m4bPlanned = s.running ? (stage === "m4b" || !!s.m4bPlanned || isOn("m4b")) : stage === "m4b";
-  $("bars").classList.toggle("single", !m4bPlanned && stage !== "m4b");
-  $("bars").classList.toggle("failed", stage === "error");
-  const merge = stage === "done" || stage === "m4b" ? 100 : Math.max(0, Math.min(100, s.progress || 0));
-  const m4b = stage === "done" ? 100 : Math.max(0, Math.min(100, s.m4bProgress || 0));
-  $("barMerge").style.transform = `scaleX(${(stage === "idle" ? 0 : merge) / 100})`;
-  $("barM4b").style.transform = `scaleX(${m4b / 100})`;
+  const fromRun = stage !== "idle" && s.steps && s.steps.length;
+  const steps = fromRun ? s.steps : plannedSteps();
+  if (s.running && !lastRunning) { lengths.clear(); shown.clear(); }
+  lastRunning = !!s.running;
+  buildSteps(steps);
+
+  const cur = Math.max(0, steps.findIndex(st => st.id === s.step));
+  const curStep = steps[cur];
+  if (fromRun && s.step && (s.stepElapsed != null || s.stepTotal != null)) {
+    lengths.set(s.step, { elapsed: s.stepElapsed, total: s.stepTotal });
+  }
+
+  steps.forEach((st, i) => {
+    const el = stepEls.get(st.id);
+    let cls = "pend", pct = 0;
+    if (stage === "done") { cls = "done"; pct = 100; }
+    else if (fromRun && i < cur) { cls = "done"; pct = 100; }
+    else if (fromRun && i === cur) {
+      pct = Math.max(0, Math.min(100, s.stepProgress || 0));
+      if (s.running) cls = pct === 0 && s.stepElapsed == null ? "act wait" : "act";
+      else cls = stage === "error" ? "fail" : stage === "stopped" ? "stop" : "pend";
+    }
+    setStepClass(el, cls);
+    target.set(st.id, pct);
+    const pc = el.querySelector(".st-pc");
+    if (cls === "pend") pc.textContent = "";
+    else if (cls === "done") pc.textContent = "100%";
+    else if (!cls.startsWith("act")) pc.textContent = `${Math.floor(pct)}%`;
+    const len = lengths.get(st.id);
+    const sub = el.querySelector(".st-sub");
+    if (cls === "done") sub.textContent = len && len.total ? fmtClock(len.total) : "";
+    else if (cls !== "pend" && len && len.total) sub.textContent = `${fmtClock(len.elapsed)} / ${fmtClock(len.total)}`;
+    else sub.textContent = "";
+  });
+  if (!easing) easing = requestAnimationFrame(tickSteps);
 
   const dot = $("dot");
   dot.className = "dot" + (s.running ? " live" : stage === "done" ? " ok" : stage === "error" ? " bad" : "");
 
-  const titles = { idle: "Ready", merge: "Merging", m4b: "Making the M4B", done: "Done", error: "Merge failed", stopped: "Stopped" };
-  $("stage").textContent = titles[stage] || s.status || "Ready";
-
-  let detail = "";
-  if (s.running) {
-    const pct = stage === "m4b" ? m4b : merge;
-    const bits = [`${Math.floor(pct)}%`];
+  let title = "Ready", detail = "";
+  if (s.running && curStep) {
+    title = `Step ${cur + 1} of ${steps.length} · ${doing(curStep)}`;
+    const bits = [];
     if (s.speed) bits.push(`${s.speed.toFixed(1)}× realtime`);
     const eta = fmtEta(s.etaSeconds);
-    if (eta) bits.push(eta);
+    if (eta) bits.push(`${eta} on this step`);
     detail = bits.join("   ");
   } else if (stage === "done") {
+    title = "Done";
     detail = s.m4bOutput ? `${baseName(s.lastWav)} and ${baseName(s.m4bOutput)}` : baseName(s.lastWav || s.output);
-  } else if (stage === "error" || stage === "stopped") {
+  } else if (stage === "error") {
+    title = "Merge failed";
     detail = s.status || "";
+  } else if (stage === "stopped") {
+    title = "Stopped";
+    detail = curStep ? `during ${curStep.label.charAt(0).toLowerCase()}${curStep.label.slice(1)}` : "";
   } else if (!s.ffmpegFound && s.ffmpegFound !== undefined) {
     detail = "FFmpeg isn't installed, so merging won't work";
+  } else if (state.count) {
+    detail = `${steps.length} ${steps.length === 1 ? "step" : "steps"}`;
   }
+  $("stage").textContent = title;
   $("detail").textContent = detail;
-  $("next").textContent = s.running && stage === "merge" && m4bPlanned ? "M4B next" : "";
   $("stopBtn").hidden = !s.running;
 
   // header actions
   $("mergeBtn").disabled = !s.running && state.count === 0;
   $("openBtn").disabled = !(s.lastWav || s.output);
-  if (s.running) setMergeLabel(stage === "m4b" ? "Encoding" : "Merging", "stop");
+  if (s.running) setMergeLabel(curStep && curStep.id === "m4b" ? "Encoding" : "Merging", "stop");
   else setMergeLabel(stage === "done" ? "Merge again" : "Merge", "play");
-  $("mergeFill").style.transform = `scaleX(${s.running ? (stage === "m4b" ? (50 + m4b / 2) : merge / (m4bPlanned ? 2 : 1)) / 100 : 0})`;
+  const overall = s.running && steps.length ? (cur + (s.stepProgress || 0) / 100) / steps.length : 0;
+  $("mergeFill").style.transform = `scaleX(${overall})`;
 
   // lock the settings while a merge runs
   document.querySelectorAll(".side input, .side select, .side .switch, #outBtn").forEach(el => { el.disabled = !!s.running; });
@@ -560,21 +679,43 @@ function makeDemo() {
     clear: () => { files = []; return ret(); },
     stop: () => { clearInterval(timer); st = { ...st, running: false, stage: "stopped", status: "Stopped. Nothing was saved." }; emit("log", { time: time(), message: "Stopped by you.", tag: "warning" }); return ret(); },
     start: ({ options }) => {
-      st = { running: true, stage: "merge", progress: 0, m4bProgress: 0, speed: 1.9, etaSeconds: 660, m4b: options.m4b, m4bPlanned: options.m4b };
+      const steps = plannedSteps();
+      const book = files.reduce((a, f) => a + f.seconds, 0);
+      const rate = { convert: 9, join: 2.2, measure: 5, master: 3, m4b: 2.6 };   // % per tick
+      st = { running: true, stage: "merge", steps, step: steps[0].id, stepProgress: 0, stepElapsed: null, stepTotal: null, speed: 1.9, etaSeconds: 660, m4b: options.m4b };
       emit("log", { time: time(), message: `Merging ${files.length} chapters`, tag: "info" });
+      let wait = 3;
       timer = setInterval(() => {
-        if (st.stage === "merge") { st.progress += 3.5; st.etaSeconds = Math.max(0, st.etaSeconds - 25); if (st.progress >= 100) { st.progress = 100; emit("log", { time: time(), message: "WAV saved", tag: "success" }); st.stage = st.m4b ? "m4b" : "done"; if (!st.m4b) { st.running = false; clearInterval(timer); } } }
-        else if (st.stage === "m4b") { st.m4bProgress += 6; st.etaSeconds = Math.max(0, (100 - st.m4bProgress) * 3); if (st.m4bProgress >= 100) { st.m4bProgress = 100; st.stage = "done"; st.running = false; clearInterval(timer); emit("log", { time: time(), message: "M4B saved with chapters", tag: "success" }); } }
+        if (wait-- > 0) { emit("state", snap()); return; }
+        const i = steps.findIndex(x => x.id === st.step);
+        const total = st.step === "convert" ? files[3].seconds : book;
+        st.stepProgress = Math.min(100, st.stepProgress + rate[st.step]);
+        st.stepTotal = total; st.stepElapsed = total * st.stepProgress / 100;
+        st.etaSeconds = Math.round((100 - st.stepProgress) * 9);
+        if (st.stepProgress >= 100) {
+          if (i + 1 < steps.length) {
+            st.step = steps[i + 1].id; st.stepProgress = 0; st.stepElapsed = null; st.stepTotal = null; wait = 2;
+            if (st.step === "m4b") { st.stage = "m4b"; emit("log", { time: time(), message: "WAV saved", tag: "success" }); }
+          } else {
+            st.stage = "done"; st.running = false; clearInterval(timer);
+            emit("log", { time: time(), message: "Saved", tag: "success" });
+          }
+        }
+        if (freeze && st.step === freeze[0] && st.stepProgress >= freeze[1]) {
+          clearInterval(timer);
+          if (freeze[2]) { st.running = false; st.stage = freeze[2]; st.status = freeze[2] === "error" ? "Loudness measurement failed. The activity log has the details." : "Stopped. Nothing was saved."; }
+        }
         emit("state", snap());
-      }, 300);
+      }, 60);
       return ret();
     },
   };
   const q = new URLSearchParams(location.search).get("demo");
+  const freeze = { run: ["master", 46], fail: ["measure", 40, "error"], stopped: ["master", 58, "stopped"], wait: ["join", 0] }[q] || null;
   if (q === "empty") files = [];
-  if (q === "run" || q === "m4b") setTimeout(() => {
-    handlers.start({ options: { m4b: q === "m4b" } });
-    setTimeout(() => clearInterval(timer), q === "m4b" ? 9600 : 3600);
+  if (q && q !== "empty" && q !== "idle") setTimeout(() => {
+    ["m4b", "acx", "autoConvert"].forEach(id => setSwitch(id, true));
+    handlers.start({ options: { m4b: true } });
   }, 100);
   return {
     invoke: (cmd, args) => (handlers[cmd] || ret)(args || {}),

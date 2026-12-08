@@ -18,7 +18,7 @@ use serde::Serialize;
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
-use state::{format_progress_detail, AppState, Options, StateJson};
+use state::{format_progress_detail, AppState, Options, StateJson, StepJson};
 
 /// At most this often are "state" events sent while a merge runs.
 const EMIT_INTERVAL: Duration = Duration::from_millis(125);
@@ -377,6 +377,40 @@ fn clear(shared: tauri::State<Shared>) -> StateJson {
     shared.snapshot()
 }
 
+/// The steps a merge with these inputs and options goes through, plus whether it
+/// converts and whether it runs the loudness passes.
+fn plan_steps(inputs: &[engine::Input], mo: &engine::MergeOptions, do_m4b: bool) -> (Vec<StepJson>, bool, bool) {
+    let step = |id: &str, label: String| StepJson { id: id.into(), label };
+    let plural = |n: usize, one: &str, many: &str| format!("{} {}", n, if n == 1 { one } else { many });
+    let base = engine::base_format(inputs);
+    let odd = if mo.auto_convert && mo.crossfade_ms == 0 {
+        inputs
+            .iter()
+            .filter(|i| (i.framerate, i.channels as u32, i.sampwidth as u32) != base)
+            .count()
+    } else {
+        0
+    };
+    let do_loudnorm = mo.acx_master || mo.normalize_master;
+    let mut steps = Vec::new();
+    if odd > 0 {
+        steps.push(step("convert", format!("Convert {}", plural(odd, "file", "files"))));
+    }
+    let verb = if mo.crossfade_ms > 0 { "Crossfade" } else { "Join" };
+    steps.push(step("join", format!("{} {}", verb, plural(inputs.len(), "chapter", "chapters"))));
+    if do_loudnorm {
+        steps.push(step("measure", "Measure loudness".into()));
+        steps.push(step(
+            "master",
+            if mo.acx_master { "Master for ACX".into() } else { "Normalize loudness".into() },
+        ));
+    }
+    if do_m4b {
+        steps.push(step("m4b", "Encode M4B".into()));
+    }
+    (steps, odd > 0, do_loudnorm)
+}
+
 #[tauri::command]
 fn start(shared: tauri::State<Shared>, options: Options) -> Result<StateJson, String> {
     let (inputs, output, ffmpeg) = {
@@ -425,6 +459,12 @@ fn start(shared: tauri::State<Shared>, options: Options) -> Result<StateJson, St
         st.output = output.clone();
         st.merge_options = merge_options.clone();
         st.cancel = Some(cancel.clone());
+        let (steps, _, _) = plan_steps(&inputs, &merge_options, do_m4b);
+        st.step = steps.first().map(|s| s.id.clone()).unwrap_or_default();
+        st.steps = steps;
+        st.step_progress = 0.0;
+        st.step_elapsed = None;
+        st.step_total = None;
     }
     shared.log("Starting merge...", "success");
     shared.emit_state(true);
@@ -523,6 +563,7 @@ fn run_merge(
     ffmpeg: Option<String>,
 ) {
     let mut runner = engine::RealRunner;
+    let (_, has_convert, do_loudnorm) = plan_steps(&inputs, &merge_options, do_m4b);
 
     let progress_shared = shared.clone();
     let mut progress = move |pct: f64,
@@ -533,6 +574,17 @@ fn run_merge(
         {
             let mut st = state::lock_recovering(&progress_shared.state);
             st.progress = pct;
+            let (step, within) = engine::merge_step(pct, has_convert, do_loudnorm);
+            if st.step != step {
+                st.step = step.to_string();
+                st.step_elapsed = None;
+                st.step_total = None;
+            }
+            st.step_progress = within;
+            if elapsed.is_some() {
+                st.step_elapsed = elapsed;
+                st.step_total = total;
+            }
             st.progress_detail = format_progress_detail(elapsed, total, speed, size_mb);
             st.speed = speed.unwrap_or(0.0);
             st.eta_seconds = match (elapsed, total, speed) {
@@ -564,6 +616,19 @@ fn run_merge(
             let mut st = state::lock_recovering(&m4b_shared.state);
             st.m4b_progress = pct;
             st.m4b_detail = format_progress_detail(elapsed, total, speed, size_mb);
+            st.step = "m4b".into();
+            st.step_progress = (((pct - 5.0) / 93.0) * 100.0).clamp(0.0, 100.0);
+            if elapsed.is_some() {
+                st.step_elapsed = elapsed;
+                st.step_total = total;
+            }
+            st.speed = speed.unwrap_or(st.speed);
+            st.eta_seconds = match (elapsed, total, speed) {
+                (Some(elapsed), Some(total), Some(speed)) if speed > 0.0 && elapsed < total => {
+                    Some((total - elapsed) / speed)
+                }
+                _ => st.eta_seconds,
+            };
             if let (Some(elapsed), Some(total)) = (elapsed, total) {
                 if total > 0.0 {
                     st.status = format!(
@@ -636,6 +701,10 @@ fn run_merge(
             let mut st = state::lock_recovering(&shared.state);
             st.stage = "m4b".into();
             st.status = "Exporting M4B...".into();
+            st.step = "m4b".into();
+            st.step_progress = 0.0;
+            st.step_elapsed = None;
+            st.step_total = None;
         }
         shared.emit_state(true);
         let (m4b_ok, path) = engine::export_m4b(
