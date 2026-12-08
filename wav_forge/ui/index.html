@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WAV Forge</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <header class="header">
+    <img class="logo" src="icon-small.svg" alt="" width="28" height="28">
+    <div class="brand">WAV Forge</div>
+    <div class="stats" id="stats">No chapters yet</div>
+    <button class="btn" id="openBtn" disabled><span data-icon="folderOpen"></span>Open output</button>
+    <button class="btn primary" id="mergeBtn" disabled>
+      <span class="fill" id="mergeFill"></span>
+      <span class="btn-label" id="mergeLabel"><span data-icon="play"></span><span id="mergeText">Merge</span></span>
+    </button>
+  </header>
+
+  <main class="main">
+    <section class="tracks" aria-label="Chapters">
+      <div class="toolbar">
+        <button class="btn" id="addBtn"><span data-icon="filePlus"></span>Add files</button>
+        <button class="btn" id="folderBtn"><span data-icon="folderPlus"></span>Add folder</button>
+        <span class="spacer"></span>
+        <span class="selinfo" id="selInfo"></span>
+        <div class="sel-tools hidden" id="selTools">
+          <button class="btn icon" id="upBtn" aria-label="Move up" title="Move up (Alt+Up)"><span data-icon="up"></span></button>
+          <button class="btn icon" id="downBtn" aria-label="Move down" title="Move down (Alt+Down)"><span data-icon="down"></span></button>
+          <button class="btn icon danger-ghost" id="removeBtn" aria-label="Remove" title="Remove (Delete)"><span data-icon="trash"></span></button>
+        </div>
+        <button class="btn icon" id="sortBtn" aria-label="Sort by name" title="Sort by name"><span data-icon="sort"></span></button>
+        <button class="btn icon" id="moreBtn" aria-label="Clear list" title="Clear list"><span data-icon="clear"></span></button>
+      </div>
+      <div class="cols"><span></span><span>#</span><span>Name</span><span>Length</span><span>Format</span><span class="r">Size</span></div>
+      <div class="list" id="list" tabindex="0" aria-label="Chapter list">
+        <div id="rows"></div>
+        <div class="add-more" id="addMore" hidden><span data-icon="download"></span>Drop WAVs or folders anywhere, they're added in place</div>
+      </div>
+      <div class="empty" id="empty">
+        <div class="empty-card">
+          <div class="empty-icon" data-icon="download"></div>
+          <h2>Drop your chapters here</h2>
+          <p>WAV files or a whole folder. They're added where they are, nothing gets copied.</p>
+          <div class="actions">
+            <button class="btn" id="emptyAdd"><span data-icon="filePlus"></span>Add files</button>
+            <button class="btn" id="emptyFolder"><span data-icon="folderPlus"></span>Add folder</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="side" aria-label="Output settings">
+      <h3>Save to</h3>
+      <div class="save">
+        <input class="field" id="output" spellcheck="false" placeholder="merged_output" aria-label="Output file name">
+        <button class="btn icon" id="outBtn" aria-label="Choose where to save" title="Choose where to save"><span data-icon="dots"></span></button>
+      </div>
+      <div class="where" id="where"></div>
+      <div class="formats">
+        <select id="sampleRate" aria-label="Sample rate"></select>
+        <select id="bitDepth" aria-label="Bit depth"></select>
+        <select id="channels" aria-label="Channels"><option value="1">Mono</option><option value="2">Stereo</option></select>
+      </div>
+
+      <h3>Export</h3>
+      <div class="opt">
+        <button class="switch" role="switch" id="m4b" aria-labelledby="m4bL"></button>
+        <span class="label" id="m4bL" data-for="m4b">Chaptered M4B</span>
+        <select id="bitrate" style="width:74px" aria-label="M4B bitrate"><option value="32">32k</option><option value="48">48k</option><option value="64">64k</option><option value="96">96k</option><option value="128">128k</option><option value="192">192k</option></select>
+      </div>
+      <div class="opt">
+        <button class="switch" role="switch" id="acx" aria-labelledby="acxL"></button>
+        <span class="label" id="acxL" data-for="acx">ACX mastering<span class="hint">Loudness and peaks set for Audible</span></span>
+      </div>
+      <div class="opt">
+        <button class="switch" role="switch" id="autoConvert" aria-labelledby="convL"></button>
+        <span class="label" id="convL" data-for="autoConvert">Convert mismatched files<span class="hint" id="convHint">Every chapter matches</span></span>
+      </div>
+
+      <h3>Finishing</h3>
+      <div class="opt">
+        <button class="switch" role="switch" id="normalizeMaster" aria-labelledby="normL"></button>
+        <span class="label" id="normL" data-for="normalizeMaster">Normalize master</span>
+        <span class="unit-wrap"><input class="num-input" id="headroom" type="number" step="0.5" aria-label="Headroom in dB"><span class="unit">dB</span></span>
+      </div>
+      <div class="opt">
+        <button class="switch" role="switch" id="trimSilence" aria-labelledby="trimL"></button>
+        <span class="label" id="trimL" data-for="trimSilence">Trim silence</span>
+        <span class="unit-wrap"><input class="num-input" id="trimThreshold" type="number" step="1" aria-label="Trim threshold in dB"><span class="unit">dB</span></span>
+      </div>
+      <div class="opt">
+        <button class="switch" role="switch" id="fadeIn" aria-labelledby="finL"></button>
+        <span class="label" id="finL" data-for="fadeIn">Fade in</span>
+        <span class="unit-wrap"><input class="num-input" id="fadeInMs" type="number" step="100" min="0" aria-label="Fade in length in ms"><span class="unit">ms</span></span>
+      </div>
+      <div class="opt">
+        <button class="switch" role="switch" id="fadeOut" aria-labelledby="foutL"></button>
+        <span class="label" id="foutL" data-for="fadeOut">Fade out</span>
+        <span class="unit-wrap"><input class="num-input" id="fadeOutMs" type="number" step="100" min="0" aria-label="Fade out length in ms"><span class="unit">ms</span></span>
+      </div>
+      <div class="opt">
+        <button class="switch" role="switch" id="gap" aria-labelledby="gapL"></button>
+        <span class="label" id="gapL" data-for="gap">Gap between chapters</span>
+        <span class="unit-wrap"><input class="num-input" id="gapMs" type="number" step="100" min="0" aria-label="Gap length in ms"><span class="unit">ms</span></span>
+      </div>
+      <div class="opt">
+        <button class="switch" role="switch" id="crossfade" aria-labelledby="xfL"></button>
+        <span class="label" id="xfL" data-for="crossfade">Crossfade</span>
+        <span class="unit-wrap"><input class="num-input" id="crossfadeMs" type="number" step="100" min="0" aria-label="Crossfade length in ms"><span class="unit">ms</span></span>
+      </div>
+      <div class="pair">
+        <div><label for="speed">Speed</label><span class="unit-wrap"><input class="num-input" id="speed" type="number" step="0.05" min="0.5" max="2"><span class="unit">×</span></span></div>
+        <div><label for="gain">Gain</label><span class="unit-wrap"><input class="num-input" id="gain" type="number" step="0.5" min="-40" max="40"><span class="unit">dB</span></span></div>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="footer" id="footer">
+    <div class="status-row">
+      <span class="dot" id="dot"></span>
+      <span class="stage" id="stage">Ready</span>
+      <span class="detail" id="detail"></span>
+      <span class="spacer"></span>
+      <span class="next" id="next"></span>
+      <button class="btn danger-ghost" id="stopBtn" hidden><span data-icon="stop"></span>Stop</button>
+    </div>
+    <div class="bars single" id="bars"><div class="bar"><i id="barMerge"></i></div><div class="bar"><i id="barM4b"></i></div></div>
+    <button class="log-toggle" id="logToggle" aria-expanded="false" aria-controls="log"><span data-icon="chevronUp"></span><span class="last" id="lastLog">Activity log</span></button>
+    <div class="log-wrap"><div><div class="log" id="log" role="log"></div></div></div>
+  </footer>
+</div>
+
+<div class="drop" id="drop" aria-hidden="true">
+  <div class="drop-inner"><span data-icon="download"></span><div>Drop to add</div><p>WAV files or folders, added in place</p></div>
+</div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
