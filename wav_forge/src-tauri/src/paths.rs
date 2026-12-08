@@ -140,36 +140,80 @@ pub fn default_folder(files: &[String]) -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// `resolve_output_path` from wav_web.py: a bare name goes next to the current
-/// output (else the default folder), and `.wav` is added when there is no suffix.
+/// `~` and `~/...` become `$HOME`. Anything else is left alone.
+pub fn expand_home(value: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if value == "~" {
+        return home;
+    }
+    if let Some(rest) = value.strip_prefix("~/") {
+        if !home.is_empty() {
+            return format!("{}/{}", home.trim_end_matches('/'), rest);
+        }
+    }
+    value.to_string()
+}
+
+/// A name that a Linux file system accepts: no NUL, no trailing spaces or dots,
+/// and `.wav` on the end unless it is already there (in any case).
+pub fn clean_output_name(name: &str) -> String {
+    let without_nul: String = name.chars().filter(|c| *c != '\0').collect();
+    let mut trimmed = without_nul.trim_end_matches([' ', '.']).to_string();
+    if trimmed.is_empty() {
+        trimmed = "merged_output".to_string();
+    }
+    if !trimmed.to_lowercase().ends_with(".wav") {
+        // append, never replace: "Vol. 2" is a name, not an extension
+        trimmed.push_str(".wav");
+    }
+    trimmed
+}
+
+/// `resolve_output_path` from wav_web.py, plus what the "Save to" field needs: a
+/// bare name (or one with a slash) stays next to the current output, `~` expands,
+/// and a dot inside the name is part of the name.
 pub fn resolve_output_path(value: &str, files: &[String], current_output: &str) -> String {
-    let mut value = value.trim().trim_matches('"').to_string();
+    let mut value = value.trim().trim_matches('"').trim().to_string();
     if value.is_empty() {
         value = current_output.to_string();
     }
+    value = expand_home(&value);
 
-    let looks_pathed = Path::new(&value).is_absolute()
-        || Path::new(&value)
+    let folder = if !current_output.is_empty() {
+        Path::new(&expand_home(current_output))
             .parent()
-            .map(|p| !p.as_os_str().is_empty())
-            .unwrap_or(false);
-    let mut path = if !value.is_empty() && looks_pathed {
-        PathBuf::from(&value)
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| default_folder(files))
     } else {
-        let folder = if !current_output.is_empty() {
-            Path::new(current_output)
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| default_folder(files))
-        } else {
-            default_folder(files)
-        };
-        let name = if value.is_empty() { "merged_output.wav" } else { &value };
-        folder.join(name)
+        default_folder(files)
     };
-    if path.extension().is_none() {
-        path.set_extension("wav");
-    }
+
+    let path = if value.is_empty() {
+        folder.join("merged_output.wav")
+    } else if Path::new(&value).is_absolute() {
+        // an absolute path keeps its folders and gets the file name cleaned
+        match (Path::new(&value).parent(), Path::new(&value).file_name()) {
+            (Some(parent), Some(name)) => {
+                parent.join(clean_output_name(&name.to_string_lossy()))
+            }
+            _ => PathBuf::from(&value),
+        }
+    } else {
+        // "sub/book" is relative to the output folder, not to the process cwd
+        let name = clean_output_name(
+            &Path::new(&value)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "merged_output".to_string()),
+        );
+        let mut path = folder;
+        if let Some(parent) = Path::new(&value).parent() {
+            if !parent.as_os_str().is_empty() {
+                path.push(parent);
+            }
+        }
+        path.join(name)
+    };
     path.to_string_lossy().to_string()
 }
 
@@ -217,6 +261,66 @@ mod tests {
     }
 
     #[test]
+    fn output_names_keep_the_dots_in_the_name() {
+        let dir = std::env::temp_dir().join(format!("wav-forge-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = vec![dir.join("track.wav").to_string_lossy().to_string()];
+        let current = dir.join("merged_output.wav").to_string_lossy().to_string();
+        let name_of = |value: &str| {
+            Path::new(&resolve_output_path(value, &files, &current))
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        };
+        // A1: .wav is appended, a dot in the middle is just part of the name
+        assert_eq!(name_of("Cry or Better Yet Beg"), "Cry or Better Yet Beg.wav");
+        assert_eq!(name_of("Vol. 2"), "Vol. 2.wav");
+        assert_eq!(name_of("Book 1.5"), "Book 1.5.wav");
+        assert_eq!(name_of("my.book.wav"), "my.book.wav");
+        assert_eq!(name_of("UPPER.WAV"), "UPPER.WAV");
+        // A4: trailing spaces and dots are trimmed, NUL is dropped
+        assert_eq!(name_of("Book 1.5. "), "Book 1.5.wav");
+        assert_eq!(name_of("spaced   "), "spaced.wav");
+        assert_eq!(name_of("nul\0name"), "nulname.wav");
+        assert_eq!(name_of("..."), "merged_output.wav");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn home_and_relative_output_values() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("wav-forge-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let files = vec![dir.join("a.wav").to_string_lossy().to_string()];
+        let current = dir.join("merged_output.wav").to_string_lossy().to_string();
+
+        // A3: ~ expands to $HOME
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(expand_home("~/Music/book"), format!("{}/Music/book", home));
+        assert_eq!(expand_home("~notarun"), "~notarun");
+        assert_eq!(
+            resolve_output_path("~/Music/book", &files, &current),
+            format!("{}/Music/book.wav", home)
+        );
+
+        // A3: a relative value with a slash stays under the current output folder
+        assert_eq!(
+            resolve_output_path("sub/book", &files, &current),
+            dir.join("sub").join("book.wav").to_string_lossy()
+        );
+        // an absolute path is kept, only its name is cleaned
+        let absolute = dir.join("sub").join("out");
+        assert_eq!(
+            resolve_output_path(&absolute.to_string_lossy(), &files, &current),
+            dir.join("sub").join("out.wav").to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn output_path_rules() {
         let dir = std::env::temp_dir().join(format!("wav-forge-out-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -243,7 +347,11 @@ mod tests {
         );
         // absolute and pathed values are taken as they are
         assert_eq!(resolve_output_path("/tmp/out/test.wav", &files, &current), "/tmp/out/test.wav");
-        assert_eq!(resolve_output_path("sub/test", &files, &current), "sub/test.wav");
+        // A3: a relative value with a slash is relative to the output folder
+        assert_eq!(
+            PathBuf::from(resolve_output_path("sub/test", &files, &current)),
+            dir.join("sub").join("test.wav")
+        );
         // quotes and spaces around a pasted path are trimmed
         assert_eq!(
             resolve_output_path("  \"/tmp/a b/out.wav\"  ", &files, ""),

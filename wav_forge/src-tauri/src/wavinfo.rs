@@ -261,6 +261,16 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_file_is_not_a_wav() {
+        let dir = std::env::temp_dir().join("wav-forge-wavinfo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.wav");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(get_wav_info(&empty).is_err());
+        assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+    }
+
+    #[test]
     fn garbage_and_truncated_files() {
         let dir = std::env::temp_dir().join("wav-forge-wavinfo");
         std::fs::create_dir_all(&dir).unwrap();

@@ -252,9 +252,18 @@ pub fn temp_path_near(final_path: &str, suffix: Option<&str>) -> Result<PathBuf,
         Some(s) => s.to_string(),
         None => format!(".tmp{}", if ext.is_empty() { ".wav".to_string() } else { ext }),
     };
-    let path = folder.join(format!(".{}.{}{}", base, temp_token(), suffix));
-    std::fs::File::create(&path).map_err(|e| e.to_string())?;
-    Ok(path)
+    // A name that is free right now; the file itself is created by whoever writes
+    // it, so a merge that fails early leaves nothing behind.
+    for _ in 0..32 {
+        let path = folder.join(format!(".{}.{}{}", base, temp_token(), suffix));
+        if !path.exists() {
+            return Ok(path);
+        }
+    }
+    Err(format!(
+        "Could not find a free temporary file name in {}",
+        folder.display()
+    ))
 }
 
 fn atomic_replace(src: &Path, dst: &Path) -> Result<(), String> {
@@ -853,7 +862,13 @@ fn preflight_merge(
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    std::fs::create_dir_all(&out_dir).map_err(|e| MergeError::Message(e.to_string()))?;
+    std::fs::create_dir_all(&out_dir).map_err(|e| {
+        MergeError::Message(format!(
+            "Could not create the output folder {}: {}",
+            out_dir.display(),
+            e
+        ))
+    })?;
     let writable = std::fs::metadata(&out_dir)
         .map(|m| !m.permissions().readonly())
         .unwrap_or(false);
@@ -888,8 +903,23 @@ fn preflight_merge(
         return Err(MergeError::Message("Speed must be greater than 0.".into()));
     }
 
+    let output_abs = absolute_path(output_path);
     for input in inputs {
         let path = Path::new(&input.path);
+        // A5: never overwrite a chapter with the output.
+        if absolute_path(&input.path) == output_abs {
+            return Err(MergeError::Message(format!(
+                "The output would overwrite {}, one of the chapters. Pick another name.",
+                input.name
+            )));
+        }
+        // B3: the concat demuxer's file list is line based.
+        if input.path.contains('\n') || input.path.contains('\r') {
+            return Err(MergeError::Message(format!(
+                "{} has a line break in its name, which the file list cannot represent. Rename it.",
+                input.name
+            )));
+        }
         if input.path.is_empty() || !path.exists() {
             return Err(MergeError::Message(format!(
                 "Input file not found: {}",
@@ -1310,7 +1340,13 @@ pub fn do_merge(
         } else if options.normalize_master {
             suffix.push_str("_Normalized");
         }
-        let final_output_path = if !suffix.is_empty() {
+        // The suffix marks a mastered render of the default name. Once the user has
+        // picked their own name, the file has to be exactly that name.
+        let default_stem = Path::new(output_path)
+            .file_stem()
+            .map(|s| s.to_string_lossy() == "merged_output")
+            .unwrap_or(false);
+        let final_output_path = if !suffix.is_empty() && default_stem {
             let path = Path::new(output_path);
             let stem = path
                 .file_stem()
@@ -1391,10 +1427,13 @@ pub fn do_merge(
         }
 
         if do_loudnorm {
+            let pre_master = pre_master_path
+                .clone()
+                .ok_or_else(|| MergeError::Message("No intermediate file for the loudnorm pass".into()))?;
             let (ok, message) = loudnorm_two_pass(
                 runner,
                 ffmpeg,
-                &pre_master_path.clone().unwrap().to_string_lossy(),
+                &pre_master.to_string_lossy(),
                 &temp_out.to_string_lossy(),
                 &options,
                 output_dur,
@@ -1594,7 +1633,9 @@ pub fn chapter_timeline(inputs: &[Input], merge_options: &MergeOptions) -> (Vec<
 /// `^(.*\bChapter\s+\d+)(?:_\d+)?$`, case insensitive: the group without `_N`,
 /// which is what makes `Chapter 01_2` a continuation of `Chapter 01`.
 fn chapter_part_key(stem: &str) -> Option<String> {
-    let lower = stem.to_lowercase();
+    // ASCII lowercasing keeps every byte offset valid, which `to_lowercase` does not:
+    // "İ" becomes two chars and every slice below would land in the middle of one.
+    let lower = stem.to_ascii_lowercase();
     let mut search_end = lower.len();
     while let Some(pos) = lower[..search_end].rfind("chapter") {
         search_end = pos;
@@ -2670,6 +2711,463 @@ mod tests {
         );
         let leftovers = dot_files(&out_dir);
         assert!(leftovers.is_empty(), "temp files left: {:?}", leftovers);
+    }
+
+    // ── bug hunt: names, refusals, stops, temp files ────────────────────────
+
+    fn tone_input(dir: &Path, name: &str, seconds: f64) -> Input {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        make_tone(&path, seconds, 24000, 1);
+        Input {
+            name: name.to_string(),
+            path: path.to_string_lossy().to_string(),
+            duration: seconds,
+            channels: 1,
+            sampwidth: 2,
+            framerate: 24000,
+        }
+    }
+
+    /// A2: a name the user typed is used exactly, even with ACX mastering on.
+    #[test]
+    fn output_name_is_exactly_what_the_user_typed() {
+        let base = test_base("naming");
+        let dir = base.join("fixtures");
+        let inputs = vec![
+            tone_input(&dir, "Chapter 01.wav", 3.0),
+            tone_input(&dir, "Chapter 02.wav", 3.0),
+        ];
+        let options = MergeOptions {
+            tgt_framerate: 24000,
+            tgt_channels: 1,
+            acx_master: true, // this used to add "_ACX_Mastered" to any name
+            ..Default::default()
+        };
+        let out_dir = base.join("named");
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        // what the user typed into "Save to", through the same resolver the UI uses
+        let typed = crate::paths::resolve_output_path(
+            "Vol. 2",
+            &inputs.iter().map(|i| i.path.clone()).collect::<Vec<_>>(),
+            &out_dir.join("merged_output.wav").to_string_lossy(),
+        );
+        let output = std::path::PathBuf::from(&typed);
+        assert_eq!(output, out_dir.join("Vol. 2.wav"), "A1: .wav is appended");
+        let mut runner = RealRunner;
+        let mut progress = |_: f64, _: Option<f64>, _: Option<f64>, _: Option<f64>, _: Option<f64>| {};
+        let mut log = |_: &str, _: &str| {};
+        let mut status = |_: &str| {};
+        let (ok, wav, _stats) = do_merge(
+            &mut runner,
+            Some(&ffmpeg_bin()),
+            &inputs,
+            &output.to_string_lossy(),
+            &options,
+            &mut progress,
+            &mut log,
+            Some(&mut status),
+            None,
+        );
+        assert!(ok, "merge failed: {}", wav);
+        assert_eq!(
+            Path::new(&wav).file_name().unwrap().to_string_lossy(),
+            "Vol. 2.wav",
+            "the typed name must survive ACX"
+        );
+        let m4b = run_m4b(&wav, &inputs, &options, 64).expect("m4b path");
+        assert_eq!(
+            Path::new(&m4b).file_name().unwrap().to_string_lossy(),
+            "Vol. 2.m4b",
+            "the m4b takes the same stem"
+        );
+        // the default name keeps its suffix, which parity.py still expects
+        let (ok, wav) = run_merge(&base.join("default"), &inputs, &options);
+        assert!(ok);
+        assert_eq!(
+            Path::new(&wav).file_name().unwrap().to_string_lossy(),
+            "merged_output_ACX_Mastered.wav"
+        );
+        let leftovers = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with('.'))
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "temp files left: {:?}", leftovers);
+    }
+
+    /// A5: the output must never replace one of the chapters.
+    #[test]
+    fn output_may_not_overwrite_a_chapter() {
+        let base = test_base("overwrite");
+        let inputs = vec![
+            tone_input(&base.join("in"), "Chapter 01.wav", 2.0),
+            tone_input(&base.join("in"), "Chapter 02.wav", 2.0),
+        ];
+        let mut runner = RealRunner;
+        let mut progress = |_: f64, _: Option<f64>, _: Option<f64>, _: Option<f64>, _: Option<f64>| {};
+        let mut log = |_: &str, _: &str| {};
+        let mut status = |_: &str| {};
+        let (ok, message, _stats) = do_merge(
+            &mut runner,
+            Some(&ffmpeg_bin()),
+            &inputs,
+            &inputs[0].path,
+            &MergeOptions::default(),
+            &mut progress,
+            &mut log,
+            Some(&mut status),
+            None,
+        );
+        assert!(!ok);
+        assert_eq!(
+            message,
+            "The output would overwrite Chapter 01.wav, one of the chapters. Pick another name."
+        );
+        assert!(Path::new(&inputs[0].path).is_file(), "the chapter is still there");
+    }
+
+    /// B3: quotes, apostrophes and unicode in a chapter name survive the concat list.
+    #[test]
+    fn names_with_quotes_and_unicode_are_escaped() {
+        let base = test_base("oddnames");
+        let inputs = vec![
+            tone_input(&base.join("in"), "It's a \"test\" ünïcode.wav", 2.0),
+            tone_input(&base.join("in"), "Chapitre 02 — été.wav", 2.0),
+        ];
+        let options = MergeOptions {
+            tgt_framerate: 24000,
+            tgt_channels: 1,
+            auto_convert: true,
+            ..Default::default()
+        };
+        let (ok, wav) = run_merge(&base.join("out"), &inputs, &options);
+        assert!(ok, "merge failed: {}", wav);
+        let (duration, _, _) = probe_duration(&wav);
+        assert!((duration - 4.0).abs() < 0.1, "both tracks merged, got {}", duration);
+    }
+
+    /// B3: a line break in a name cannot go into the concat list; say so.
+    #[test]
+    fn line_break_in_a_name_is_refused() {
+        let base = test_base("newline");
+        let inputs = vec![
+            tone_input(&base.join("in"), "Chapter 01.wav", 2.0),
+            Input {
+                name: "Chapter\n02.wav".to_string(),
+                path: base.join("in").join("Chapter\n02.wav").to_string_lossy().to_string(),
+                duration: 2.0,
+                channels: 1,
+                sampwidth: 2,
+                framerate: 24000,
+            },
+        ];
+        std::fs::write(&inputs[1].path, std::fs::read(&inputs[0].path).unwrap()).unwrap();
+        let mut runner = RealRunner;
+        let mut progress = |_: f64, _: Option<f64>, _: Option<f64>, _: Option<f64>, _: Option<f64>| {};
+        let mut log = |_: &str, _: &str| {};
+        let mut status = |_: &str| {};
+        let (ok, message, _stats) = do_merge(
+            &mut runner,
+            Some(&ffmpeg_bin()),
+            &inputs,
+            &base.join("out").to_string_lossy(),
+            &MergeOptions::default(),
+            &mut progress,
+            &mut log,
+            Some(&mut status),
+            None,
+        );
+        assert!(!ok);
+        assert!(message.contains("line break"), "{}", message);
+    }
+
+    /// B4: an output folder that cannot be written to fails with a clear message.
+    #[test]
+    fn read_only_output_folder_fails_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = test_base("readonly");
+        let inputs = vec![
+            tone_input(&base.join("in"), "Chapter 01.wav", 2.0),
+            tone_input(&base.join("in"), "Chapter 02.wav", 2.0),
+        ];
+        let out_dir = base.join("locked");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::set_permissions(&out_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let out_path = out_dir.join("merged_output.wav");
+        let mut runner = RealRunner;
+        let mut progress = |_: f64, _: Option<f64>, _: Option<f64>, _: Option<f64>, _: Option<f64>| {};
+        let mut log = |_: &str, _: &str| {};
+        let mut status = |_: &str| {};
+        let (ok, message, _stats) = do_merge(
+            &mut runner,
+            Some(&ffmpeg_bin()),
+            &inputs,
+            &out_path.to_string_lossy(),
+            &MergeOptions::default(),
+            &mut progress,
+            &mut log,
+            Some(&mut status),
+            None,
+        );
+        std::fs::set_permissions(&out_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!ok);
+        assert!(
+            message.contains("not writable") || message.contains("Could not create"),
+            "unclear message: {}",
+            message
+        );
+        assert!(!out_path.exists(), "nothing may be published");
+        let leftovers = dot_files(&out_dir);
+        assert!(leftovers.is_empty(), "temp files left: {:?}", leftovers);
+    }
+
+    /// B5: stopping during the loudnorm analysis stops promptly and cleans up.
+    #[test]
+    fn cancel_during_loudnorm_analysis() {
+        let base = test_base("cancel-analysis");
+        let inputs = vec![
+            tone_input(&base.join("in"), "Chapter 01.wav", 40.0),
+            tone_input(&base.join("in"), "Chapter 02.wav", 40.0),
+        ];
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let options = MergeOptions {
+            tgt_framerate: 24000,
+            tgt_channels: 1,
+            acx_master: true,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let flag = &cancel;
+        let ffmpeg = ffmpeg_bin();
+        let out_str = out_dir.join("merged_output.wav").to_string_lossy().to_string();
+        let started = std::time::Instant::now();
+        let (ok, message, stop_latency) = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let mut runner = RealRunner;
+                let mut progress =
+                    |_: f64, _: Option<f64>, _: Option<f64>, _: Option<f64>, _: Option<f64>| {};
+                let mut log = |_: &str, _: &str| {};
+                let mut stopped_at: Option<std::time::Instant> = None;
+                let mut status = |text: &str| {
+                    if text.starts_with("Analyzing loudness") && stopped_at.is_none() {
+                        flag.store(true, Ordering::Relaxed);
+                        stopped_at = Some(std::time::Instant::now());
+                    }
+                };
+                let (ok, message, _stats) = do_merge(
+                    &mut runner,
+                    Some(&ffmpeg),
+                    &inputs,
+                    &out_str,
+                    &options,
+                    &mut progress,
+                    &mut log,
+                    Some(&mut status),
+                    Some(flag),
+                );
+                (ok, message, stopped_at.map(|at| at.elapsed()))
+            });
+            handle.join().expect("merge thread")
+        });
+        assert!(!ok, "a cancelled merge must not report success");
+        assert_eq!(message, "Cancelled");
+        let latency = stop_latency.expect("the analysis step must have been reached");
+        assert!(
+            latency < Duration::from_secs(2),
+            "stop took {:?} (whole run {:?})",
+            latency,
+            started.elapsed()
+        );
+        let leftovers = dot_files(&out_dir);
+        assert!(leftovers.is_empty(), "temp files left: {:?}", leftovers);
+        assert_eq!(
+            crate::state::final_stage(false, true, true, true),
+            ("stopped", "Cancelled")
+        );
+    }
+
+    /// B5: stopping during the M4B encode stops promptly and cleans up.
+    #[test]
+    fn cancel_during_the_m4b_step() {
+        let base = test_base("cancel-m4b");
+        let inputs = vec![
+            tone_input(&base.join("in"), "Chapter 01.wav", 60.0),
+            tone_input(&base.join("in"), "Chapter 02.wav", 60.0),
+        ];
+        let options = MergeOptions {
+            tgt_framerate: 24000,
+            tgt_channels: 1,
+            auto_convert: true,
+            ..Default::default()
+        };
+        let (ok, wav) = run_merge(&base.join("out"), &inputs, &options);
+        assert!(ok, "merge failed: {}", wav);
+        let dir = Path::new(&wav).parent().unwrap().to_path_buf();
+
+        let cancel = AtomicBool::new(false);
+        let flag = &cancel;
+        let ffmpeg = ffmpeg_bin();
+        let (m4b_ok, path, stop_latency) = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let mut runner = RealRunner;
+                let mut progress =
+                    |_: f64, _: Option<f64>, _: Option<f64>, _: Option<f64>, _: Option<f64>| {};
+                let mut log = |_: &str, _: &str| {};
+                let mut stopped_at: Option<std::time::Instant> = None;
+                let mut status = |text: &str| {
+                    if text.starts_with("Encoding M4B") && stopped_at.is_none() {
+                        flag.store(true, Ordering::Relaxed);
+                        stopped_at = Some(std::time::Instant::now());
+                    }
+                };
+                let (ok, path) = export_m4b(
+                    &mut runner,
+                    Some(&ffmpeg),
+                    &wav,
+                    &inputs,
+                    192, // a high bitrate, so the encode is still running when we stop
+                    &mut log,
+                    &mut progress,
+                    Some(&mut status),
+                    Some(flag),
+                    &options,
+                );
+                (ok, path, stopped_at.map(|at| at.elapsed()))
+            });
+            handle.join().expect("m4b thread")
+        });
+        assert!(!m4b_ok, "a cancelled export must not report success");
+        assert!(path.is_none());
+        let latency = stop_latency.expect("the encode step must have been reached");
+        assert!(latency < Duration::from_secs(2), "stop took {:?}", latency);
+        let leftovers = dot_files(&dir);
+        assert!(leftovers.is_empty(), "temp files left: {:?}", leftovers);
+        assert!(
+            !Path::new(&wav).with_extension("m4b").exists(),
+            "a cancelled export must not publish"
+        );
+    }
+
+    /// B6-3: with a crossfade the expected length already has the overlaps taken
+    /// off, so the bar does not jump to the end before the file is done.
+    #[test]
+    fn crossfade_length_and_progress_are_honest() {
+        let base = test_base("crossfade");
+        let inputs = vec![
+            tone_input(&base.join("in"), "Chapter 01.wav", 3.0),
+            tone_input(&base.join("in"), "Chapter 02.wav", 3.0),
+            tone_input(&base.join("in"), "Chapter 03.wav", 3.0),
+        ];
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let options = MergeOptions {
+            tgt_framerate: 24000,
+            tgt_channels: 1,
+            auto_convert: true,
+            crossfade_ms: 500,
+            ..Default::default()
+        };
+        let mut runner = RealRunner;
+        let mut seen: Vec<(f64, Option<f64>, Option<f64>)> = Vec::new();
+        let mut progress = |pct: f64, elapsed: Option<f64>, total: Option<f64>, _s: Option<f64>, _m: Option<f64>| {
+            seen.push((pct, elapsed, total));
+        };
+        let mut log = |_: &str, _: &str| {};
+        let mut status = |_: &str| {};
+        let output = out_dir.join("merged_output.wav");
+        let (ok, wav, _stats) = do_merge(
+            &mut runner,
+            Some(&ffmpeg_bin()),
+            &inputs,
+            &output.to_string_lossy(),
+            &options,
+            &mut progress,
+            &mut log,
+            Some(&mut status),
+            None,
+        );
+        assert!(ok, "merge failed: {}", wav);
+        let (duration, _, _) = probe_duration(&wav);
+        // 3 x 3 s minus two 0.5 s crossfades
+        assert!(
+            (duration - 8.0).abs() < 0.05,
+            "crossfaded length should be 8 s, got {}",
+            duration
+        );
+        assert_eq!(seen.last().map(|s| s.0), Some(100.0));
+        let before_the_end = &seen[..seen.len() - 1];
+        assert!(
+            before_the_end.iter().all(|(pct, _, _)| *pct < 99.0),
+            "the bar reached the end early: {:?}",
+            before_the_end
+        );
+        let mut previous = 0.0;
+        for (pct, _, _) in &seen {
+            assert!(*pct >= previous - 0.001, "progress went backwards: {:?}", seen);
+            previous = *pct;
+        }
+        // the total it reports is the real output length
+        let reported = seen
+            .iter()
+            .filter_map(|(_, elapsed, total)| match (elapsed, total) {
+                (Some(_), Some(total)) => Some(*total),
+                _ => None,
+            })
+            .next();
+        assert!(
+            reported.map(|total| (total - 8.0).abs() < 0.05).unwrap_or(false),
+            "progress total should be 8 s, got {:?}",
+            reported
+        );
+    }
+
+    /// B6-5: temp names are reserved, not created empty.
+    #[test]
+    fn temp_names_are_not_created_up_front() {
+        let base = test_base("tempnames");
+        let target = base.join("merged_output.wav");
+        let first = temp_path_near(&target.to_string_lossy(), None).unwrap();
+        let second = temp_path_near(&target.to_string_lossy(), None).unwrap();
+        assert_ne!(first, second);
+        assert!(!first.exists(), "nothing to clean up if the merge never starts");
+        assert!(!second.exists());
+        assert_eq!(first.parent().unwrap(), base.as_path());
+        // it never creates folders either: preflight is what makes them, with a
+        // message the user can read
+        let missing = base.join("nope").join("x.wav");
+        let _ = temp_path_near(&missing.to_string_lossy(), None);
+        assert!(!base.join("nope").exists(), "no folder may appear here");
+    }
+
+    /// B1: a stem with non-ASCII letters must not panic in the chapter rule.
+    #[test]
+    fn chapter_names_with_non_ascii_do_not_panic() {
+        for name in ["İChapter 01.wav", "ÄÖÜ chapter 02.wav", "chapter 3_2.wav"] {
+            let input = Input {
+                name: name.to_string(),
+                duration: 1.0,
+                ..Default::default()
+            };
+            let (chapters, _total) = chapter_timeline(&[input], &MergeOptions::default());
+            assert_eq!(chapters.len(), 1);
+            assert!(!chapters[0].0.is_empty());
+        }
+        // the continuation rule still works on plain ASCII
+        let parts: Vec<Input> = ["Chapter 01.wav", "Chapter 01_2.wav", "Chapter 02.wav"]
+            .iter()
+            .map(|n| Input {
+                name: n.to_string(),
+                duration: 10.0,
+                ..Default::default()
+            })
+            .collect();
+        let (chapters, _total) = chapter_timeline(&parts, &MergeOptions::default());
+        assert_eq!(chapters.len(), 2, "01 and 01_2 stay one chapter: {:?}", chapters);
+        assert_eq!(chapters[0].0, "Chapter 01");
     }
 
     // ── cancel ──────────────────────────────────────────────────────────────

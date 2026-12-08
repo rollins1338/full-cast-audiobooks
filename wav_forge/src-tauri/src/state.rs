@@ -177,6 +177,12 @@ pub fn format_progress_detail(
     parts.join(" · ")
 }
 
+/// Lock a mutex even if a panic happened while it was held: recovering the last
+/// consistent state beats panicking every later command.
+pub fn lock_recovering<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The stage/status pair a finished run ends in (`run_merge` in main.rs).
 pub fn final_stage(
     ok: bool,
@@ -407,25 +413,38 @@ impl AppState {
         }
     }
 
-    /// `move_selected`: swap each selected item with its neighbour, in the order
-    /// that keeps a block of selected rows together.
+    /// `move_selected`: the selection moves as one block and keeps its order, the
+    /// way a list widget does it. A gappy selection stays gappy-free: rows between
+    /// the picked ones keep their place relative to the block only if they were
+    /// already outside it.
     pub fn move_items(&mut self, indices: &[usize], delta: i32) {
         if indices.is_empty() || delta == 0 {
             return;
         }
-        let mut sorted: Vec<usize> = indices.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        if delta > 0 {
-            sorted.reverse();
-        }
         let len = self.files.len();
-        for index in sorted {
-            let new_index = index as i64 + delta as i64;
-            if index < len && new_index >= 0 && (new_index as usize) < len {
-                self.files.swap(index, new_index as usize);
-            }
+        let mut picked: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|i| *i < len)
+            .collect::<std::collections::BTreeSet<usize>>()
+            .into_iter()
+            .collect();
+        if picked.is_empty() {
+            return;
         }
+        let start = (picked[0] as i64 + delta as i64)
+            .clamp(0, (len - picked.len()) as i64) as usize;
+        if start == picked[0] {
+            return; // already against the edge
+        }
+        let block: Vec<Track> = picked.iter().map(|i| self.files[*i].clone()).collect();
+        for index in picked.iter().rev() {
+            self.files.remove(*index);
+        }
+        for (offset, item) in block.into_iter().enumerate() {
+            self.files.insert(start + offset, item);
+        }
+        picked.clear();
     }
 
     /// Move one row from `from` to `to` (insert before `to`), like drag-reorder.
@@ -451,6 +470,52 @@ impl AppState {
 
     pub fn clear(&mut self) {
         self.files.clear();
+    }
+
+    /// Commands that change the list are refused while a merge is running: the
+    /// worker holds its own copy, so the merge would not even use the new order.
+    pub fn mutation_refusal(&self) -> Option<String> {
+        if self.running {
+            Some("A merge is running. Stop it before changing the file list.".to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Where "Open output" goes: the finished WAV, else the chosen output, else the
+    /// folder new files land in. None when there is nowhere to go yet.
+    pub fn output_folder(&self) -> Option<PathBuf> {
+        if !self.last_wav.is_empty() {
+            if let Some(parent) = Path::new(&self.last_wav).parent() {
+                return Some(parent.to_path_buf());
+            }
+        }
+        if !self.output.is_empty() {
+            let expanded = crate::paths::expand_home(&self.output);
+            if let Some(parent) = Path::new(&expanded).parent() {
+                if !parent.as_os_str().is_empty() {
+                    return Some(parent.to_path_buf());
+                }
+            }
+        }
+        if self.files.is_empty() {
+            return None;
+        }
+        Some(crate::paths::default_folder(&self.paths()))
+    }
+
+    /// A run that died (a panic, or a worker that could not finish) must not leave
+    /// the window stuck on "running".
+    pub fn end_with_error(&mut self, message: &str) {
+        self.running = false;
+        self.cancel = None;
+        self.exit_code = Some(1);
+        self.stage = "error".to_string();
+        self.status = message.to_string();
+        self.progress_detail.clear();
+        self.m4b_detail.clear();
+        self.speed = 0.0;
+        self.eta_seconds = None;
     }
 
     pub fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
@@ -573,6 +638,148 @@ mod tests {
         let (added, _, skipped) = state.add_paths(&[dir.to_string_lossy().to_string()]);
         assert_eq!((added, skipped), (0, 2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B6-4: a gappy selection moves as one block and keeps its order.
+    #[test]
+    fn move_selection_as_a_block() {
+        let mut s = state_with(&["a", "b", "c", "d", "e"]);
+        s.move_items(&[0, 2], 1);
+        assert_eq!(names(&s), vec!["b", "a", "c", "d", "e"]);
+        // the picked rows kept their relative order and are now adjacent
+        assert_eq!(names(&s)[0..2], ["b", "a"]);
+        // b and d jump over a and c as one block, in their own order
+        let mut s = state_with(&["a", "b", "c", "d", "e"]);
+        s.move_items(&[1, 3], -1);
+        assert_eq!(names(&s), vec!["b", "d", "a", "c", "e"]);
+        // c and e slide up past b together, keeping c before e
+        let mut s = state_with(&["a", "b", "c", "d", "e"]);
+        s.move_items(&[2, 4], -1);
+        assert_eq!(names(&s), vec!["a", "c", "e", "b", "d"]);
+        // a selection against an edge does not move
+        let mut s = state_with(&["a", "b", "c"]);
+        s.move_items(&[0, 1], -1);
+        assert_eq!(names(&s), vec!["a", "b", "c"]);
+        s.move_items(&[1, 2], 1);
+        assert_eq!(names(&s), vec!["a", "b", "c"]);
+        // duplicates and out-of-range indices are harmless
+        let mut s = state_with(&["a", "b"]);
+        s.move_items(&[1, 1, 9], -1);
+        assert_eq!(names(&s), vec!["b", "a"]);
+    }
+
+    /// B3: three hundred files in one folder is a normal audiobook.
+    #[test]
+    fn a_three_hundred_file_list_works() {
+        let dir = std::env::temp_dir().join(format!("wav-forge-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data_len = 2400u32 * 2;
+        let mut header = Vec::new();
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&(36 + data_len).to_le_bytes());
+        header.extend_from_slice(b"WAVEfmt ");
+        header.extend_from_slice(&16u32.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&24000u32.to_le_bytes());
+        header.extend_from_slice(&48000u32.to_le_bytes());
+        header.extend_from_slice(&2u16.to_le_bytes());
+        header.extend_from_slice(&16u16.to_le_bytes());
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&data_len.to_le_bytes());
+        header.resize(header.len() + data_len as usize, 0);
+        for n in 1..=300 {
+            std::fs::write(dir.join(format!("Chapter {}.wav", n)), &header).unwrap();
+        }
+        let mut state = AppState::default();
+        let (added, not_wav, _) = state.add_paths(&[dir.to_string_lossy().to_string()]);
+        assert_eq!((added, not_wav), (300, 0));
+        state.sort();
+        // natural order: Chapter 2 before Chapter 10
+        assert_eq!(names(&state)[1], "Chapter 2.wav");
+        assert_eq!(names(&state)[9], "Chapter 10.wav");
+        // shuffle and back to a stable order
+        state.shuffle();
+        assert_eq!(state.files.len(), 300);
+        state.sort();
+        assert_eq!(names(&state)[0], "Chapter 1.wav");
+        // moving the ends around does not lose a file
+        state.move_items(&[0], 1);
+        assert_eq!(names(&state)[1], "Chapter 1.wav");
+        state.move_items(&[299], -1);
+        assert_eq!(names(&state)[298], "Chapter 300.wav");
+        state.remove(&[0]);
+        assert_eq!(state.files.len(), 299);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B2: the list cannot change under a running merge.
+    #[test]
+    fn list_changes_are_refused_while_running() {
+        let mut s = state_with(&["a.wav"]);
+        assert!(s.mutation_refusal().is_none());
+        s.running = true;
+        let message = s.mutation_refusal().expect("refused while running");
+        assert!(message.contains("merge is running"));
+        s.running = false;
+        assert!(s.mutation_refusal().is_none());
+    }
+
+    /// B7: "Open output" always has somewhere to go once there is work on screen.
+    #[test]
+    fn open_output_finds_a_folder() {
+        let mut s = AppState::default();
+        assert!(s.output_folder().is_none(), "nothing to open yet");
+        let dir = std::env::temp_dir().join(format!("wav-forge-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // only the output is set: the folder is still opened
+        s.output = dir.join("merged_output.wav").to_string_lossy().to_string();
+        assert_eq!(s.output_folder(), Some(dir.clone()));
+        // a finished file wins over the typed name
+        s.last_wav = dir.join("Book.wav").to_string_lossy().to_string();
+        assert_eq!(s.output_folder(), Some(dir.clone()));
+        // with neither, the folder of the first listed file
+        let mut s = AppState::default();
+        s.files = vec![track("a.wav")];
+        s.output.clear();
+        assert_eq!(s.output_folder(), Some(std::path::PathBuf::from("/tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B1: a panic while the state was held must not poison every later command.
+    #[test]
+    fn poisoned_lock_still_works() {
+        let mutex = std::sync::Mutex::new(state_with(&["a.wav"]));
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed = flag.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let guard = mutex.lock().unwrap();
+            armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = &*guard;
+            panic!("something inside the lock went wrong")
+        }));
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(mutex.is_poisoned(), "the test must actually poison it");
+        let guard = lock_recovering(&mutex);
+        assert_eq!(guard.snapshot().count, 1, "state recovered, not lost");
+    }
+
+    /// B1: however a run dies, the window must not stay on "running".
+    #[test]
+    fn a_dead_run_ends_as_an_error() {
+        let mut s = state_with(&["a.wav"]);
+        s.running = true;
+        s.stage = "merge".into();
+        s.end_with_error("The merge stopped with an internal error.");
+        let snapshot = s.snapshot();
+        assert!(!snapshot.running);
+        assert_eq!(snapshot.stage, "error");
+        assert_eq!(snapshot.exit_code, Some(1));
+        assert!(snapshot.status.contains("internal error"));
+        // and the file list is untouched, so the user can retry
+        assert_eq!(snapshot.count, 1);
     }
 
     #[test]

@@ -465,8 +465,16 @@ function confirmClear() {
 }
 $("openBtn").onclick = () => call("open_output");
 $("stopBtn").onclick = () => call("stop");
-$("mergeBtn").onclick = () => state.running ? call("stop") : call("start", { options: options() });
-$("output").addEventListener("change", () => call("set_output", { value: $("output").value }));
+// The typed name is only sent on change (blur/Enter); Merge sends it first so a
+// click straight from the field can't start with the old name.
+const shownOutput = () => (state.outputName || "").replace(/\.wav$/i, "");
+const commitOutput = () => $("output").value === shownOutput() ? Promise.resolve() : call("set_output", { value: $("output").value });
+$("mergeBtn").onclick = async () => {
+  if (state.running) return call("stop");
+  await commitOutput();
+  return call("start", { options: options() });
+};
+$("output").addEventListener("change", commitOutput);
 $("output").addEventListener("keydown", e => { if (e.key === "Enter") e.target.blur(); });
 
 /* ---------- log ---------- */

@@ -42,13 +42,13 @@ impl Shared {
     }
 
     fn snapshot(&self) -> StateJson {
-        self.state.lock().unwrap().snapshot()
+        state::lock_recovering(&self.state).snapshot()
     }
 
     /// Send the state to the window. Throttled, except for the final one.
     fn emit_state(&self, force: bool) {
         {
-            let mut last = self.last_emit.lock().unwrap();
+            let mut last = state::lock_recovering(&self.last_emit);
             if !force && last.elapsed() < EMIT_INTERVAL {
                 return;
             }
@@ -66,7 +66,7 @@ impl Shared {
     }
 
     fn set_drop_hover(&self, value: bool) {
-        let mut hover = self.drop_hover.lock().unwrap();
+        let mut hover = state::lock_recovering(&self.drop_hover);
         if *hover == value {
             return;
         }
@@ -128,6 +128,16 @@ pub struct AddResult {
     message: String,
 }
 
+/// Commands that change the list are refused while a merge is running: the worker
+/// already holds its own copy, so the change would not even reach the merge.
+fn refusal(shared: &Shared) -> Option<StateJson> {
+    let message = state::lock_recovering(&shared.state).mutation_refusal();
+    message.map(|message| {
+        shared.log(&message, "warning");
+        shared.snapshot()
+    })
+}
+
 #[tauri::command]
 fn get_state(shared: tauri::State<Shared>) -> StateJson {
     shared.snapshot()
@@ -136,8 +146,14 @@ fn get_state(shared: tauri::State<Shared>) -> StateJson {
 /// Files and folders from the drop handler, the dialog or the command line.
 #[tauri::command]
 fn add_paths(shared: tauri::State<Shared>, paths: Vec<String>) -> AddResult {
+    if let Some(snapshot) = refusal(&shared) {
+        return AddResult {
+            state: snapshot,
+            message: "A merge is running. Stop it before changing the file list.".to_string(),
+        };
+    }
     let message = {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = state::lock_recovering(&shared.state);
         let (added, not_wav, _other) = st.add_paths(&paths);
         let mut message = if added > 0 {
             format!("Added {} files.", added)
@@ -161,7 +177,7 @@ fn add_paths(shared: tauri::State<Shared>, paths: Vec<String>) -> AddResult {
 
 async fn pick_dialog_paths(shared: &tauri::State<'_, Shared>, kind: &str) -> Result<Vec<String>, String> {
     let (folder, output) = {
-        let st = shared.state.lock().unwrap();
+        let st = state::lock_recovering(&shared.state);
         (paths::default_folder(&st.paths()), st.output.clone())
     };
     let dialog = shared.app.dialog().file();
@@ -207,9 +223,12 @@ async fn pick_dialog_paths(shared: &tauri::State<'_, Shared>, kind: &str) -> Res
 
 #[tauri::command]
 async fn pick_files(shared: tauri::State<'_, Shared>) -> Result<StateJson, String> {
+    if let Some(snapshot) = refusal(&shared) {
+        return Ok(snapshot);
+    }
     let picked = pick_dialog_paths(&shared, "files").await?;
     if !picked.is_empty() {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = state::lock_recovering(&shared.state);
         st.add_paths(&picked);
         drop(st);
         shared.emit_state(true);
@@ -219,11 +238,14 @@ async fn pick_files(shared: tauri::State<'_, Shared>) -> Result<StateJson, Strin
 
 #[tauri::command]
 async fn pick_folder(shared: tauri::State<'_, Shared>) -> Result<StateJson, String> {
+    if let Some(snapshot) = refusal(&shared) {
+        return Ok(snapshot);
+    }
     let picked = pick_dialog_paths(&shared, "folder").await?;
     for folder in picked {
         let found = paths::wav_files_in_folder(std::path::Path::new(&folder)).unwrap_or_default();
         {
-            let mut st = shared.state.lock().unwrap();
+            let mut st = state::lock_recovering(&shared.state);
             if found.is_empty() {
                 shared.log(&format!("No WAV files found in folder: {}", folder), "warning");
             } else {
@@ -242,11 +264,16 @@ async fn pick_folder(shared: tauri::State<'_, Shared>) -> Result<StateJson, Stri
 
 #[tauri::command]
 async fn pick_output(shared: tauri::State<'_, Shared>) -> Result<StateJson, String> {
+    if let Some(snapshot) = refusal(&shared) {
+        return Ok(snapshot);
+    }
     let picked = pick_dialog_paths(&shared, "output").await?;
     if let Some(path) = picked.first() {
         {
-            let mut st = shared.state.lock().unwrap();
-            st.output = path.clone();
+            let mut st = state::lock_recovering(&shared.state);
+            let files = st.paths();
+            let current = st.output.clone();
+            st.output = paths::resolve_output_path(path, &files, &current);
         }
         shared.emit_state(true);
     }
@@ -255,8 +282,11 @@ async fn pick_output(shared: tauri::State<'_, Shared>) -> Result<StateJson, Stri
 
 #[tauri::command]
 fn set_output(shared: tauri::State<Shared>, value: String) -> StateJson {
+    if let Some(snapshot) = refusal(&shared) {
+        return snapshot;
+    }
     {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = state::lock_recovering(&shared.state);
         let files = st.paths();
         let current = st.output.clone();
         st.output = paths::resolve_output_path(&value, &files, &current);
@@ -267,8 +297,11 @@ fn set_output(shared: tauri::State<Shared>, value: String) -> StateJson {
 
 #[tauri::command]
 fn remove(shared: tauri::State<Shared>, indices: Vec<usize>) -> StateJson {
+    if let Some(snapshot) = refusal(&shared) {
+        return snapshot;
+    }
     {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = state::lock_recovering(&shared.state);
         st.remove(&indices);
         shared.log("Removed selected file(s).", "muted");
     }
@@ -278,8 +311,11 @@ fn remove(shared: tauri::State<Shared>, indices: Vec<usize>) -> StateJson {
 
 #[tauri::command]
 fn move_items(shared: tauri::State<Shared>, indices: Vec<usize>, delta: i32) -> StateJson {
+    if let Some(snapshot) = refusal(&shared) {
+        return snapshot;
+    }
     {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = state::lock_recovering(&shared.state);
         st.move_items(&indices, delta);
     }
     shared.emit_state(true);
@@ -288,8 +324,11 @@ fn move_items(shared: tauri::State<Shared>, indices: Vec<usize>, delta: i32) -> 
 
 #[tauri::command]
 fn reorder(shared: tauri::State<Shared>, from: usize, to: usize) -> StateJson {
+    if let Some(snapshot) = refusal(&shared) {
+        return snapshot;
+    }
     {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = state::lock_recovering(&shared.state);
         st.reorder(from, to);
     }
     shared.emit_state(true);
@@ -298,8 +337,11 @@ fn reorder(shared: tauri::State<Shared>, from: usize, to: usize) -> StateJson {
 
 #[tauri::command]
 fn sort(shared: tauri::State<Shared>) -> StateJson {
+    if let Some(snapshot) = refusal(&shared) {
+        return snapshot;
+    }
     {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = state::lock_recovering(&shared.state);
         st.sort();
         shared.log("Sorted files.", "muted");
     }
@@ -309,8 +351,11 @@ fn sort(shared: tauri::State<Shared>) -> StateJson {
 
 #[tauri::command]
 fn shuffle(shared: tauri::State<Shared>) -> StateJson {
+    if let Some(snapshot) = refusal(&shared) {
+        return snapshot;
+    }
     {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = state::lock_recovering(&shared.state);
         st.shuffle();
         shared.log("Shuffled files.", "muted");
     }
@@ -320,8 +365,11 @@ fn shuffle(shared: tauri::State<Shared>) -> StateJson {
 
 #[tauri::command]
 fn clear(shared: tauri::State<Shared>) -> StateJson {
+    if let Some(snapshot) = refusal(&shared) {
+        return snapshot;
+    }
     {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = state::lock_recovering(&shared.state);
         st.clear();
         shared.log("Cleared file list.", "muted");
     }
@@ -332,7 +380,7 @@ fn clear(shared: tauri::State<Shared>) -> StateJson {
 #[tauri::command]
 fn start(shared: tauri::State<Shared>, options: Options) -> Result<StateJson, String> {
     let (inputs, output, ffmpeg) = {
-        let st = shared.state.lock().unwrap();
+        let st = state::lock_recovering(&shared.state);
         if st.running {
             return Err("Merge already running.".to_string());
         }
@@ -342,6 +390,17 @@ fn start(shared: tauri::State<Shared>, options: Options) -> Result<StateJson, St
         let inputs: Vec<engine::Input> = st.files.iter().map(|f| f.as_input()).collect();
         let files = st.paths();
         let output = paths::resolve_output_path("", &files, &st.output);
+        // A5: the output must never be one of the chapters.
+        if let Some(clash) = st
+            .files
+            .iter()
+            .find(|f| std::path::Path::new(&f.info.path) == std::path::Path::new(&output))
+        {
+            return Err(format!(
+                "The output would overwrite {}, one of the chapters. Pick another name.",
+                clash.info.name
+            ));
+        }
         (inputs, output, st.ffmpeg.clone())
     };
     let merge_options = options.to_merge_options();
@@ -350,7 +409,7 @@ fn start(shared: tauri::State<Shared>, options: Options) -> Result<StateJson, St
     let cancel = Arc::new(AtomicBool::new(false));
 
     {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = state::lock_recovering(&shared.state);
         st.running = true;
         st.stage = "merge".into();
         st.status = "Preparing...".into();
@@ -372,16 +431,25 @@ fn start(shared: tauri::State<Shared>, options: Options) -> Result<StateJson, St
 
     let worker = shared.inner().clone();
     std::thread::spawn(move || {
-        run_merge(
-            worker,
-            inputs,
-            output,
-            merge_options,
-            do_m4b,
-            bitrate,
-            cancel,
-            ffmpeg,
-        );
+        let panic_target = worker.clone();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_merge(
+                worker,
+                inputs,
+                output,
+                merge_options,
+                do_m4b,
+                bitrate,
+                cancel,
+                ffmpeg,
+            );
+        }));
+        if outcome.is_err() {
+            let message = "The merge stopped with an internal error. Nothing was published.";
+            state::lock_recovering(&panic_target.state).end_with_error(message);
+            panic_target.log(message, "error");
+            panic_target.emit_state(true);
+        }
     });
     Ok(shared.snapshot())
 }
@@ -389,13 +457,13 @@ fn start(shared: tauri::State<Shared>, options: Options) -> Result<StateJson, St
 #[tauri::command]
 fn stop(shared: tauri::State<Shared>) -> StateJson {
     {
-        let st = shared.state.lock().unwrap();
+        let st = state::lock_recovering(&shared.state);
         if let Some(flag) = st.cancel_flag() {
             flag.store(true, Ordering::Relaxed);
         }
     }
     {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = state::lock_recovering(&shared.state);
         if st.running {
             st.status = "Stopping...".into();
         }
@@ -406,25 +474,38 @@ fn stop(shared: tauri::State<Shared>) -> StateJson {
 
 #[tauri::command]
 fn open_output(shared: tauri::State<Shared>) -> StateJson {
-    let target = {
-        let st = shared.state.lock().unwrap();
-        if !st.last_wav.is_empty() {
-            st.last_wav.clone()
-        } else {
-            st.output.clone()
-        }
+    let folder = {
+        let st = state::lock_recovering(&shared.state);
+        st.output_folder()
     };
-    if !target.is_empty() {
-        let folder = std::path::Path::new(&target)
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let _ = std::process::Command::new("xdg-open")
-            .arg(&folder)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .stdin(std::process::Stdio::null())
-            .spawn();
+    let Some(folder) = folder else {
+        shared.log("Nowhere to open yet: add a WAV file or pick an output first.", "warning");
+        return shared.snapshot();
+    };
+    // The file may not exist yet; the folder is what matters, and it is created if
+    // the merge has not needed it yet. Opening it is a detached spawn, so the UI
+    // never waits for the desktop.
+    if !folder.is_dir() {
+        if let Err(error) = std::fs::create_dir_all(&folder) {
+            shared.log(
+                &format!("Could not open {}: {}", folder.display(), error),
+                "warning",
+            );
+            return shared.snapshot();
+        }
+    }
+    match std::process::Command::new("xdg-open")
+        .arg(&folder)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(_) => {}
+        Err(error) => shared.log(
+            &format!("Could not open {}: {}", folder.display(), error),
+            "warning",
+        ),
     }
     shared.snapshot()
 }
@@ -450,7 +531,7 @@ fn run_merge(
                               speed: Option<f64>,
                               size_mb: Option<f64>| {
         {
-            let mut st = progress_shared.state.lock().unwrap();
+            let mut st = state::lock_recovering(&progress_shared.state);
             st.progress = pct;
             st.progress_detail = format_progress_detail(elapsed, total, speed, size_mb);
             st.speed = speed.unwrap_or(0.0);
@@ -480,7 +561,7 @@ fn run_merge(
                                  speed: Option<f64>,
                                  size_mb: Option<f64>| {
         {
-            let mut st = m4b_shared.state.lock().unwrap();
+            let mut st = state::lock_recovering(&m4b_shared.state);
             st.m4b_progress = pct;
             st.m4b_detail = format_progress_detail(elapsed, total, speed, size_mb);
             if let (Some(elapsed), Some(total)) = (elapsed, total) {
@@ -504,14 +585,14 @@ fn run_merge(
     let status_shared = shared.clone();
     let mut status_cb = move |message: &str| {
         {
-            let mut st = status_shared.state.lock().unwrap();
+            let mut st = state::lock_recovering(&status_shared.state);
             st.status = message.to_string();
         }
         status_shared.emit_state(false);
     };
 
     {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = state::lock_recovering(&shared.state);
         st.stage = "merge".into();
     }
     let (mut ok, result, _stats) = engine::do_merge(
@@ -531,7 +612,7 @@ fn run_merge(
 
     if ok && !wav_result.is_empty() && !cancel.load(Ordering::Relaxed) {
         {
-            let mut st = shared.state.lock().unwrap();
+            let mut st = state::lock_recovering(&shared.state);
             st.last_wav = wav_result.clone();
             st.wav_ready = true;
             st.status = if do_m4b {
@@ -552,7 +633,7 @@ fn run_merge(
 
     if ok && do_m4b && !cancel.load(Ordering::Relaxed) {
         {
-            let mut st = shared.state.lock().unwrap();
+            let mut st = state::lock_recovering(&shared.state);
             st.stage = "m4b".into();
             st.status = "Exporting M4B...".into();
         }
@@ -575,7 +656,7 @@ fn run_merge(
 
     let cancelled = cancel.load(Ordering::Relaxed);
     {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = state::lock_recovering(&shared.state);
         st.running = false;
         st.cancel = None;
         st.exit_code = Some(if ok && !cancelled { 0 } else { 1 });
@@ -620,7 +701,7 @@ fn main() {
                 .filter(|a| !a.starts_with('-'))
                 .collect();
             if !args.is_empty() {
-                let mut st = shared.state.lock().unwrap();
+                let mut st = state::lock_recovering(&shared.state);
                 st.add_paths(&args);
             }
             shared.emit_state(true);
@@ -642,8 +723,17 @@ fn main() {
                         .iter()
                         .map(|p| p.to_string_lossy().to_string())
                         .collect();
+                    if refusal(&shared).is_some() {
+                        let _ = shared.app.emit(
+                            "dropped",
+                            serde_json::json!({
+                                "message": "A merge is running. Stop it before changing the file list."
+                            }),
+                        );
+                        return;
+                    }
                     let message = {
-                        let mut st = shared.state.lock().unwrap();
+                        let mut st = state::lock_recovering(&shared.state);
                         let (added, not_wav, _other) = st.add_paths(&picked);
                         let mut message = if added > 0 {
                             format!("Added {} files.", added)
